@@ -1,10 +1,54 @@
 # Ölçümler
 
-Bu dosya ölçüm iş akışlarının (`.github/workflows/benchmark.yml`) çıktılarından derlenir.
-Yeniden üretmek için: GitHub'da **Actions → STT benchmark → Run workflow** ya da yerelde
-`uv sync --extra audio && make bench-stt`.
+Bu dosya ölçüm iş akışlarının çıktılarından derlenir:
+`.github/workflows/realtime-benchmark.yml` (gerçek zamanlı yığın, yerelde `make up && make bench-realtime`)
+ve `.github/workflows/benchmark.yml` (STT modelleri, yerelde `make bench-stt`).
 
-Kararlar için bkz. [ADR 0004](adr/0004-stt-modeli-secimi.md).
+Kararlar için bkz. [ADR 0004](adr/0004-stt-modeli-secimi.md) ve [ADR 0005](adr/0005-gercek-zamanli-akis.md).
+
+## Aşama 4: gerçek zamanlı akış (2026-11-28)
+
+Ortam: GitHub Actions `ubuntu-latest` (4 vCPU), Docker Compose ile tüm yığın (ağ geçidi, sahte CRM,
+Redis, Prometheus, Grafana). STT `small` int8, Piper `tr_TR-dfki-medium`, kural tabanlı LLM.
+Müşteri: 5 diyalog × 3 tekrar = 39 tur, Piper ile sentezlenmiş ses WebSocket'ten gerçek zaman
+hızında akıtıldı. Koşu: [46173413672](https://github.com/Engineer-coding/voice-agent-tr/actions/runs/46173413672)
+(Grafana ekran görüntüsü artefaktta). Yeniden üretmek için: **Actions → Gerçek zamanlı ölçüm**.
+
+| Adım | p50 | p95 | En kötü | Prometheus p50 | Prometheus p95 |
+| --- | --- | --- | --- | --- | --- |
+| vad | 0.608 | 0.608 | 0.608 | 0.625 | 0.738 |
+| stt | 2.076 | 2.364 | 2.418 | 2.089 | 2.459 |
+| llm | 0.005 | 0.010 | 0.020 | 0.025 | 0.048 |
+| tts_first | 0.229 | 0.566 | 0.962 | 0.211 | 0.637 |
+| first_audio | 2.946 | 3.294 | 3.716 | 2.916 | 3.875 |
+| istemci: son ses → ilk ses | 2.788 | 3.122 | 3.528 | | |
+
+### Okuma notları
+
+- **Hedef tutmadı:** ilk ses p95 3,3 sn, hedef 2,5 sn. Döküm nedenini gösteriyor: sürenin
+  ~%70'i STT (p50 2,1 sn). VAD sessizlik beklemesi sabit 0,6 sn, LLM (kural tabanlı) ~0,01 sn,
+  ilk cümlenin seslendirilmesi 0,2-0,6 sn (uzun ilk cümlelerde artıyor).
+- STT, Aşama 3'teki "Evet" ölçümünden (~1,1 sn) yavaş: buradaki cümleler 3-5 sn ve rakam dolu,
+  çözülecek token sayısı fazla. Whisper süresi yalnızca 30 sn'lik pencereye değil, çıktı
+  uzunluğuna da bağlı.
+- İstemcinin ölçtüğü süre (son ses → ilk ses çerçevesi) sunucunun `first_audio` değeriyle
+  tutarlı (~0,15 sn daha kısa: istemci son konuşma parçasını gönderdiği anı, sunucu VAD'ın
+  son konuşma penceresini esas alıyor).
+- Prometheus/Grafana yüzdelikleri histogram kovalarından hesaplandığı için doğrudan ölçümden
+  biraz sapıyor (ör. p95 3,9 / 3,3); eğilimi izlemek için yeterli.
+- **Doğruluk:** STT iki müşterinin numarasında hane düşürdü ("0532 123 45 67" → "052234567",
+  "0544 111 22 33" → "054 411 22 33"); bu turlarda kimlik doğrulanamadı. Ölçümden sonra asistan
+  eksik duyduğu numarayı geri okuyup yazarak girişi önerecek şekilde güncellendi ve "14 May 1990"
+  gibi kısaltılmış ay adları tanınıyor.
+- Tekrarlarda "paket" diyaloğu, ilk tekrarda paketi zaten değiştirdiği için farklı ilerliyor
+  (sahte CRM durumu kalıcı); gecikme ölçümünü etkilemiyor.
+
+### Sonraki iyileştirme adayları (ölçülerek denenecek)
+
+1. STT'de zaman damgası tokenlarını kapatmak (`without_timestamps`): çözülecek token azalır.
+2. Erken çözümleme: 300 ms sessizlikte STT'yi başlatıp konuşma sürerse sonucu atmak (~0,3 sn).
+3. Sessizlik eşiğini Aşama 5'teki sıra alma çalışmasıyla birlikte 0,6 sn'den aşağı çekmek.
+4. İlk cümleyi kısa tutmak (ör. "Tabii." gibi bir giriş) ve TTS'i cümle içinde bölmek.
 
 ## Aşama 3: STT modelleri ve dosya tabanlı hat (2026-11-28)
 

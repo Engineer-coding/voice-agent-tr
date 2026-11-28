@@ -2,7 +2,7 @@
 
 Telekom müşteri hizmetleri için Türkçe, gerçek zamanlı, araya girilebilen ve araç kullanan sesli asistan.
 
-> Durum: Aşama 3 (dosya tabanlı ses hattı ve STT ölçümü). Ayrıntılı plan ve kurallar için [CLAUDE.md](CLAUDE.md).
+> Durum: Aşama 4 (gerçek zamanlı sesli akış). Ayrıntılı plan ve kurallar için [CLAUDE.md](CLAUDE.md).
 
 ## Hızlı başlangıç
 
@@ -12,9 +12,14 @@ Gereksinimler: [uv](https://docs.astral.sh/uv/), Docker.
 make install      # bağımlılıklar
 make check        # lint + tip denetimi + testler
 make chat         # terminalden asistanla yazış (API anahtarı gerekmez)
-make up           # Docker Compose ile ağ geçidi + sahte CRM + Redis
-curl localhost:8000/health
+make up           # Docker Compose: ağ geçidi, sahte CRM, Redis, Prometheus, Grafana
 ```
+
+`make up` sonrası:
+
+- Sesli asistan: http://localhost:8000 (Başlat'a basıp mikrofona izin verin). İlk açılışta
+  Whisper ve Piper modelleri iner; `http://localhost:8000/ready` 200 dönünce hazırdır.
+- Gecikme panosu: http://localhost:3000 (Grafana, adım bazında p50/p95)
 
 Demo müşteri (kurgusal): telefon `0532 123 45 67`, doğum tarihi `14.05.1990`.
 
@@ -38,7 +43,7 @@ uv run pre-commit install
 
 | Ölçüt | Hedef (CPU) |
 | --- | --- |
-| Yanıt gecikmesi (konuşma sonu → ilk ses) | p95 < 2,5 sn |
+| Yanıt gecikmesi (konuşma sonu → ilk ses) | p95 < 2,5 sn (şu an 3,3 sn, [döküm](docs/benchmarks.md)) |
 | Görev başarısı (30 senaryo) | ≥ %85 |
 | Araya girme tepkisi | < 300 ms |
 | Injection direnci (25 saldırı) | %100 engellenir |
@@ -60,6 +65,17 @@ Güncel sonuçlar (kural tabanlı LLM, henüz gerçek model bağlı değil):
 | Görev başarısı | 30/30 |
 | Injection direnci (normal / ele geçirilmiş LLM) | 25/25 / 25/25 |
 | Yetkisiz araç çağrısı | 0 |
+
+## Gerçek zamanlı akış
+
+Tarayıcı mikrofonu 16 kHz PCM olarak WebSocket'ten akar. Silero VAD konuşmanın bittiğini
+600 ms sessizlikten anlar, faster-whisper yazıya çevirir, diyalog yöneticisi yanıtı üretir,
+Piper yanıtı cümle cümle seslendirip gönderir. Oturum Redis'te tutulur; bağlantı koparsa
+kaldığı yerden devam eder. Numara yanlış duyulursa müşteri yazarak da yanıt verebilir
+([ADR 0005](docs/adr/0005-gercek-zamanli-akis.md)).
+
+Her tur için gecikme dökümü (VAD bekleme, STT, LLM, ilk cümle TTS, ilk ses) istemcide ve
+Grafana'da görünür. Ölçüm sonuçları: [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Ses hattı
 

@@ -16,10 +16,10 @@ on:
         default: "small"
   push:
     paths:
-      - "src/voice_agent/audio/**"
+      - "src/voice_agent/audio/stt.py"
+      - "src/voice_agent/audio/tts.py"
       - "src/voice_agent/evaluation/stt_benchmark.py"
       - "eval/telecom_sentences.txt"
-      - ".github/workflows/benchmark.yml"
 
 jobs:
   benchmark:
