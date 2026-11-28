@@ -70,11 +70,19 @@ def find_birth_date(text: str) -> date | None:
             return found
     lowered = _lower(text)
     for named in re.finditer(r"\b(\d{1,2})\s+([a-zçğıöşü]+)\s+(\d{4})\b", lowered):
-        if named.group(2) in MONTHS:
-            day, month, year = int(named.group(1)), MONTHS[named.group(2)], int(named.group(3))
+        month_no = _month(named.group(2))
+        if month_no is not None:
+            day, month, year = int(named.group(1)), month_no, int(named.group(3))
             if (found := _valid_date(year, month, day)) is not None:
                 return found
     return None
+
+
+def _month(word: str) -> int | None:
+    """Ay adı; STT kısaltabildiği için ilk üç harf yeterli ("May" → Mayıs). Üç harf tekildir."""
+    if len(word) < 3:
+        return None
+    return next((no for name, no in MONTHS.items() if name.startswith(word[:3])), None)
 
 
 def _valid_date(year: int, month: int, day: int) -> date | None:
@@ -175,11 +183,20 @@ class RuleBasedLLM:
     def _authenticate(self, request: LLMRequest) -> LLMDecision:
         # Son doğrulama denemesinden bu yana müşterinin söylediklerini birlikte değerlendir:
         # numara ve doğum tarihi ayrı turlarda verilebilir.
-        phone, birth = _heard_identity(_identity_texts(request.messages))
+        texts = _identity_texts(request.messages)
+        phone, birth = _heard_identity(texts)
         if phone and birth:
             return _call(ToolName.VERIFY_IDENTITY, phone=phone, birth_date=birth.isoformat())
         if phone:
             return LLMDecision(reply="Teşekkürler. Doğum tarihinizi de söyler misiniz?")
+        partial = _partial_phone(texts)
+        if partial:
+            return LLMDecision(
+                reply=(
+                    f"Telefon numaranızı tam anlayamadım, {partial} olarak duydum. 11 haneli "
+                    "numaranızı tekrar söyler misiniz? İsterseniz ekrandaki alana yazabilirsiniz."
+                )
+            )
         return LLMDecision(
             reply="Kimliğinizi doğrulamak için telefon numaranızı ve doğum tarihinizi söyler misiniz?"
         )
@@ -260,6 +277,16 @@ class RuleBasedLLM:
                 return "Sizi bir müşteri temsilcisine aktarıyorum, lütfen hatta kalın."
             case _:
                 return "İşleminiz tamamlandı."
+
+
+def _partial_phone(texts: list[str]) -> str | None:
+    """Telefon numarasına benzeyen ama eksik/fazla haneli rakam dizisi (STT hane düşürmüş olabilir)."""
+    for text in reversed(texts):
+        for match in re.finditer(r"0?5[\d\s\-]{5,}\d", text):
+            digits = re.sub(r"\D", "", match.group(0))
+            if 7 <= len(digits) <= 13 and not find_phone(digits):
+                return digits
+    return None
 
 
 def _identity_mismatch(request: LLMRequest) -> str:

@@ -37,7 +37,9 @@ Varsayım: GPU yok, her şey CPU'da çalışmalı.
 - `make check`: lint + typecheck + test
 - `make chat`: terminalden asistanla yazışma (kural tabanlı LLM, sahte CRM süreç içinde)
 - `make crm`: sahte CRM servisini 8100 portunda çalıştır
-- `make up` / `make down`: Docker Compose
+- `make up` / `make down`: Docker Compose (ağ geçidi + istemci :8000, sahte CRM, Redis, Prometheus :9090, Grafana :3000)
+- `make serve`: ağ geçidini Docker olmadan çalıştır (ses modelleri ilk açılışta iner)
+- `make bench-stt` / `make bench-realtime`: STT karşılaştırması / çalışan yığında gecikme ölçümü (uzun; GitHub Actions'ta çalıştır)
 
 ## Kod standartları
 
