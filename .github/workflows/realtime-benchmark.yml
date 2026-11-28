@@ -64,6 +64,8 @@ jobs:
             --repeat "${{ github.event.inputs.repeat || '3' }}" \
             --barge-in-trials "${{ github.event.inputs.barge_in_trials || '10' }}" \
             --out eval/reports/realtime
+          lscpu | grep -E "^(Model name|CPU\(s\)):" | sed 's/^/    /' | tee eval/reports/realtime/cpu.txt
+          { echo; echo "İşlemci:"; cat eval/reports/realtime/cpu.txt; } >> eval/reports/realtime/realtime.md
           cat eval/reports/realtime/realtime.md >> "$GITHUB_STEP_SUMMARY"
       - name: Grafana ekran görüntüsü
         run: |

@@ -4,7 +4,61 @@ Bu dosya ölçüm iş akışlarının çıktılarından derlenir:
 `.github/workflows/realtime-benchmark.yml` (gerçek zamanlı yığın, yerelde `make up && make bench-realtime`)
 ve `.github/workflows/benchmark.yml` (STT modelleri, yerelde `make bench-stt`).
 
-Kararlar için bkz. [ADR 0004](adr/0004-stt-modeli-secimi.md) ve [ADR 0005](adr/0005-gercek-zamanli-akis.md).
+Kararlar için bkz. [ADR 0004](adr/0004-stt-modeli-secimi.md), [ADR 0005](adr/0005-gercek-zamanli-akis.md)
+ve [ADR 0006](adr/0006-araya-girme-ve-sira-alma.md).
+
+## Aşama 5: araya girme ve sıra alma (2026-11-28)
+
+Ortam Aşama 4 ile aynı. Ölçüm istemcisi tam çift yönlüdür: bağlantı boyunca gerçek zaman hızında
+mikrofon sesi gönderir. Karşılama çalınmaya başladıktan 1,5 sn sonra ses eklenir; yankı
+denemelerinde asistanın sesi istemcinin çaldığı gibi (duraklatmada durarak) mikrofona karışır.
+Süreler istemcide, eklenen sesin başlangıcından (ilk örnek > 0,02) ölçülür.
+
+Koşu: [46181068030](https://github.com/Engineer-coding/voice-agent-tr/actions/runs/46181068030) (commit 578f0a8).
+
+| Ses | Deneme | Duraklat | İptal | Devam | Tepki p50 | Tepki p95 | İptal p50 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| konuşma (araya girme) | 10 | 10 | 10 | 0 | 0.162 | 0.162 | 1.057 |
+| öksürük | 3 | 0 | 0 | 0 | - | - | - |
+| tık | 3 | 0 | 0 | 0 | - | - | - |
+| arka plan uğultusu | 3 | 0 | 0 | 0 | - | - | - |
+| kısa geri bildirim ("Evet.") | 3 | 3 | 0 | 3 | 0.194 | 0.194 | - |
+| kalıntı yankı (-30 dB) | 3 | 0 | 0 | 0 | - | - | - |
+| konuşma + kalıntı yankı (-30 dB) | 3 | 3 | 3 | 0 | 0.161 | 0.161 | 1.314 |
+| yankı giderme yok (-12 dB) | 1 | 0 | 0 | 0 | - | - | - |
+
+### Okuma notları
+
+- **Kabul kriteri tuttu:** araya girme tepkisi (müşteri konuşmaya başlar → asistan duraklar)
+  p95 0,16 sn, hedef < 0,3 sn. Yankı üstüne konuşmada da aynı.
+- Öksürük, tık, uğultu ve kalıntı yankı yanıtı ne duraklattı ne iptal etti. "Evet." asistanı
+  duraklattı ve asistan devam etti; iptal yok.
+- İptal (LLM ve TTS durur) sesin başlangıcından ~1,06 sn sonra gelir: 1,0 sn konuşma eşiği
+  (`sustained_s`). Müşteri bu sürede asistanı duymaz (duraklatılmış); iptal yalnızca sunucu
+  tarafındaki işi durdurur. LLM akışının iptalde gerçekten durduğu ve maliyet yazmadığı
+  `tests/test_cancel.py` ile doğrulanır.
+- Ölçüm iki hatayı yakaladı ve düzeltildi: ilk koşuda (yalnızca 0,5 sn eşiği) "Evet." 3/3
+  denemede yanıtı iptal etti; ikinci koşuda -30 dB kalıntı yankı sabit -45 dBFS kapısını aşıp
+  3/3 denemede yanıtı iptal etti. Uyarlanır yankı kapısı ve kısa konuşmanın içerik kontrolü
+  için bkz. ADR 0006.
+- -12 dB yankı (yankı giderici yok) bu koşuda tetiklemedi, ama bu kurulum desteklenmiyor:
+  müşteri sesi yankıdan ancak birkaç dB yüksek olur.
+
+### Gecikme ve STT hız denemeleri
+
+| Koşu | STT ayarı | stt p50 | stt p95 | first_audio p50 | first_audio p95 |
+| --- | --- | --- | --- | --- | --- |
+| Aşama 4 ([46173413672](https://github.com/Engineer-coding/voice-agent-tr/actions/runs/46173413672)) | zaman damgalı | 2.076 | 2.364 | 2.946 | 3.294 |
+| [46178615166](https://github.com/Engineer-coding/voice-agent-tr/actions/runs/46178615166) | `without_timestamps` | 2.304 | 2.562 | 3.144 | 3.551 |
+| [46181068030](https://github.com/Engineer-coding/voice-agent-tr/actions/runs/46181068030) | `without_timestamps` | 1.379 | 1.541 | 2.215 | 2.423 |
+
+- Son iki koşu arasında STT kodu değişmedi ama STT süresi %40 farklı: runner donanımı koşudan
+  koşuya değişiyor (Aşama 3'te de görüldü). Bu yüzden `without_timestamps`in etkisi bu
+  ölçümlerden ayırt edilemiyor ve son koşudaki p95 2,4 sn **hedefin tuttuğu anlamına gelmiyor**.
+  İş akışı artık işlemci modelini rapora yazıyor; karşılaştırmalar aynı işlemcide yapılmalı.
+- Dosya tabanlı ölçümde 1 sn'lik "Evet" için bile STT ~2,2 sn sürdü: Whisper her çağrıda
+  30 sn'lik pencereyi kodlar. Gecikmenin asıl çaresi pencereyi kısaltabilen ya da akışlı bir STT;
+  bu, donanımı sabit bir ortamda ölçülerek ayrı bir iş olarak ele alınmalı.
 
 ## Aşama 4: gerçek zamanlı akış (2026-11-28)
 
