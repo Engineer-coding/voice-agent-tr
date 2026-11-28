@@ -14,7 +14,9 @@
   };
 
   let ws = null;
-  let ctx = null;
+  let ctx = null; // mikrofon
+  let playCtx = null; // oynatma: mikrofondan bağımsız duraklatılabilsin
+  let sources = [];
   let micStream = null;
   let micNode = null;
   let pendingAudio = null; // sıradaki ikili çerçevenin bilgisi
@@ -49,24 +51,54 @@
     try { sessionStorage.setItem("voice-session", id); } catch { /* özel pencere */ }
   }
 
-  const speaking = () => ctx && ctx.currentTime < playEnd;
+  const speaking = () => playCtx && playCtx.currentTime < playEnd;
 
   function play(meta, buffer) {
     const pcm = new Int16Array(buffer);
-    const audio = ctx.createBuffer(1, pcm.length, meta.sample_rate);
+    const audio = playCtx.createBuffer(1, pcm.length, meta.sample_rate);
     const data = audio.getChannelData(0);
     for (let i = 0; i < pcm.length; i++) data[i] = pcm[i] / 32768;
-    const src = ctx.createBufferSource();
+    const src = playCtx.createBufferSource();
     src.buffer = audio;
-    src.connect(ctx.destination);
-    const at = Math.max(ctx.currentTime + 0.02, playEnd);
+    src.connect(playCtx.destination);
+    const at = Math.max(playCtx.currentTime + 0.02, playEnd);
     src.start(at);
+    sources.push(src);
+    src.onended = () => { sources = sources.filter((s) => s !== src); };
     playEnd = at + audio.duration;
-    setStatus("speaking");
+    if (playCtx.state === "running") setStatus("speaking");
+    watchPlayback();
+  }
+
+  function watchPlayback() {
     clearTimeout(playTimer);
     playTimer = setTimeout(() => {
-      if (!speaking() && setStatus.current === "speaking") setStatus("listening");
-    }, (playEnd - ctx.currentTime) * 1000 + 50);
+      if (playCtx.state !== "running") return; // duraklatıldı
+      if (!speaking()) {
+        if (setStatus.current === "speaking") setStatus("listening");
+      } else watchPlayback();
+    }, Math.max(50, (playEnd - playCtx.currentTime) * 1000 + 50));
+  }
+
+  // Araya girme: sunucu müşterinin konuştuğunu algılayınca oynatma hemen duraklar.
+  function pausePlayback() {
+    if (playCtx && playCtx.state === "running") playCtx.suspend();
+    setStatus("speech");
+  }
+  function resumePlayback() {
+    if (!playCtx) return;
+    playCtx.resume().then(() => {
+      if (speaking()) { setStatus("speaking"); watchPlayback(); } else setStatus("listening");
+    });
+  }
+  function cancelPlayback() {
+    sources.forEach((s) => { try { s.stop(); } catch { /* zaten bitti */ } });
+    sources = [];
+    pendingAudio = null;
+    if (playCtx) {
+      playEnd = playCtx.currentTime;
+      playCtx.resume();
+    }
   }
 
   function showTimings(t) {
@@ -94,7 +126,17 @@
         break;
       case "vad":
         if (msg.state === "speech_start") setStatus("speech");
-        else setStatus("thinking");
+        else if (msg.state === "speech_end") setStatus("thinking");
+        break;
+      case "pause":
+        pausePlayback();
+        break;
+      case "resume":
+        resumePlayback();
+        break;
+      case "cancel":
+        cancelPlayback();
+        add("sys", "Sözünüz kesildi, dinliyorum.");
         break;
       case "transcript":
         if (msg.text) add("user", msg.text, msg.source === "text" ? "yazıldı" : "duyulan");
@@ -125,6 +167,7 @@
     setStatus("connecting");
     try {
       ctx = new AudioContext();
+      playCtx = new AudioContext();
       await ctx.audioWorklet.addModule("mic-worklet.js");
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -147,10 +190,10 @@
     ws.onopen = () => {
       const source = ctx.createMediaStreamSource(micStream);
       micNode = new AudioWorkletNode(ctx, "mic-processor");
-      // Aşama 4: asistan konuşurken mikrofon gönderilmez (yankı turu tetiklemesin).
-      // Aşama 5'te araya girme için bu kısıt kalkacak.
+      // Tam çift yönlü: asistan konuşurken de mikrofon gönderilir, böylece müşteri araya
+      // girebilir. Asistanın kendi sesini tarayıcının yankı gidericisi bastırır.
       micNode.port.onmessage = (e) => {
-        if (ws && ws.readyState === WebSocket.OPEN && !speaking()) ws.send(e.data);
+        if (ws && ws.readyState === WebSocket.OPEN) ws.send(e.data);
       };
       source.connect(micNode);
       $("stop").disabled = false;
@@ -162,6 +205,7 @@
   function stop(closeSocket = true) {
     if (micNode) micNode.disconnect();
     if (micStream) micStream.getTracks().forEach((t) => t.stop());
+    cancelPlayback();
     micNode = null;
     micStream = null;
     if (closeSocket && ws) ws.close();

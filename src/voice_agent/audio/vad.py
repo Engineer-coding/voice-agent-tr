@@ -5,7 +5,6 @@ olasılığı verir; `Endpointer` bu olasılıklardan konuşmanın başladığı
 """
 
 from collections import deque
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -68,6 +67,11 @@ class SileroVAD:
         return float(np.asarray(out).reshape(-1)[0])
 
 
+def rms_dbfs(window: FloatArray) -> float:
+    rms = float(np.sqrt(np.mean(np.square(window)))) if window.size else 0.0
+    return float(20 * np.log10(rms + 1e-10))
+
+
 class EnergyVAD:
     """Enerji eşiğine dayalı basit VAD. Testlerde ve model yokken kullanılır."""
 
@@ -78,18 +82,22 @@ class EnergyVAD:
         return None
 
     def probability(self, window: FloatArray) -> float:
-        rms = float(np.sqrt(np.mean(np.square(window)))) if window.size else 0.0
-        db = 20 * np.log10(rms + 1e-10)
-        return 1.0 if db > self.threshold_db else 0.0
+        return 1.0 if rms_dbfs(window) > self.threshold_db else 0.0
 
 
 @dataclass(frozen=True)
 class EndpointConfig:
     threshold: float = 0.5
-    min_speech_s: float = 0.25  # bundan kısa sesler (öksürük, tık) yok sayılır
+    start_s: float = 0.2  # aday konuşma: asistan duraklatılır (araya girme tepkisi)
+    min_speech_s: float = 0.25  # bundan kısa sesler (tık, nefes) tur sayılmaz
+    confirm_s: float = 0.5  # asistan konuşurken bu kadar konuşma araya girmeyi onaylar
     end_silence_s: float = 0.6  # bu kadar sessizlik konuşmayı bitirir
     pre_roll_s: float = 0.3  # konuşma başından önce eklenen ses (ilk hece kesilmesin)
     max_utterance_s: float = 30.0  # Whisper penceresi
+    # Asistan konuşurken bu seviyenin altındaki pencereler konuşma sayılmaz: yankı gidericiden
+    # sızan asistan sesi (kalıntı yankı) araya girme tetiklemesin. Mikrofona konuşan müşteri
+    # tipik olarak -35..-10 dBFS'tir.
+    barge_in_gate_dbfs: float = -45.0
 
 
 @dataclass(frozen=True)
@@ -97,9 +105,11 @@ class Utterance:
     """Tamamlanmış bir konuşma parçası. Zamanlar akışın başından itibaren ses saniyesidir."""
 
     samples: FloatArray
-    start_s: float
+    start_s: float  # ön ek dahil başlangıç
+    onset_s: float  # ilk konuşma penceresinin başı
     speech_end_s: float  # son konuşma penceresinin sonu
     endpoint_s: float  # konuşma sonu kararının verildiği an
+    voiced_s: float  # konuşma içeren pencerelerin toplam süresi
 
     @property
     def duration_s(self) -> float:
@@ -111,25 +121,33 @@ class Utterance:
         return self.endpoint_s - self.speech_end_s
 
 
-EventCallback = Callable[[str, float], None]
+@dataclass(frozen=True)
+class SpeechEvent:
+    """Konuşma durumu değişikliği.
+
+    - `speech_start`: `start_s` kadar konuşma algılandı (aday; gürültü olabilir)
+    - `speech_confirmed`: `confirm_s` kadar konuşma (gerçek konuşma, araya girme onayı)
+    - `speech_end`: konuşma bitti, `utterance` dolu
+    - `noise_end`: aday konuşma `min_speech_s`e ulaşmadan bitti (öksürük, tık)
+    """
+
+    kind: str
+    at_s: float  # olayın algılandığı pencerenin sonu
+    onset_s: float
+    utterance: "Utterance | None" = None
+
+    @property
+    def detection_delay_s(self) -> float:
+        """Konuşmanın başlangıcı → bu olayın algılanması."""
+        return self.at_s - self.onset_s
 
 
 class Endpointer:
-    """Akan sesten konuşma parçalarını çıkarır.
+    """Akan sesten konuşma olaylarını ve tamamlanan konuşma parçalarını çıkarır."""
 
-    `feed` her çağrıda tamamlanan parçaları döndürür. `on_event("speech_start" | "speech_end", t)`
-    istemciye anlık durum göstermek için kullanılabilir.
-    """
-
-    def __init__(
-        self,
-        vad: VAD,
-        config: EndpointConfig | None = None,
-        on_event: EventCallback | None = None,
-    ) -> None:
+    def __init__(self, vad: VAD, config: EndpointConfig | None = None) -> None:
         self.vad = vad
         self.config = config or EndpointConfig()
-        self.on_event = on_event
         self._buffer = np.zeros(0, dtype=np.float32)
         self._processed = 0  # işlenen pencere sayısı
         pre_roll = round(self.config.pre_roll_s / WINDOW_S)
@@ -137,75 +155,84 @@ class Endpointer:
         self._speech: list[FloatArray] = []
         self._in_speech = False
         self._start_s = 0.0
+        self._onset_s = 0.0
         self._speech_windows = 0
         self._silence_windows = 0
         self._last_voiced_end_s = 0.0
+        self.gate_active = False  # oturum, asistan konuşurken açar
 
     @property
     def in_speech(self) -> bool:
         return self._in_speech
 
-    def reset(self) -> None:
-        self.vad.reset()
-        self._speech = []
-        self._in_speech = False
-        self._history.clear()
-
-    def feed(self, samples: FloatArray) -> list[Utterance]:
+    def feed(self, samples: FloatArray) -> list[SpeechEvent]:
         self._buffer = np.concatenate([self._buffer, samples.astype(np.float32)])
-        done: list[Utterance] = []
+        events: list[SpeechEvent] = []
         while self._buffer.size >= WINDOW:
             window, self._buffer = self._buffer[:WINDOW], self._buffer[WINDOW:]
-            utterance = self._step(window)
-            if utterance is not None:
-                done.append(utterance)
-        return done
+            events.extend(self._step(window))
+        return events
 
-    def _step(self, window: FloatArray) -> Utterance | None:
+    def _windows(self, seconds: float) -> int:
+        return max(1, round(seconds / WINDOW_S))
+
+    def _step(self, window: FloatArray) -> list[SpeechEvent]:
         cfg = self.config
         start_s = self._processed * WINDOW_S
         self._processed += 1
         end_s = self._processed * WINDOW_S
         voiced = self.vad.probability(window) >= cfg.threshold
+        if voiced and self.gate_active and rms_dbfs(window) < cfg.barge_in_gate_dbfs:
+            voiced = False
+        events: list[SpeechEvent] = []
 
         if not self._in_speech:
             if voiced:
                 self._in_speech = True
                 self._speech = [*self._history, window]
                 self._start_s = start_s - len(self._history) * WINDOW_S
+                self._onset_s = start_s
                 self._speech_windows = 1
                 self._silence_windows = 0
                 self._last_voiced_end_s = end_s
+                if self._windows(cfg.start_s) == 1:
+                    events.append(SpeechEvent("speech_start", end_s, start_s))
             else:
                 self._history.append(window)
-            return None
+            return events
 
         self._speech.append(window)
         if voiced:
             self._speech_windows += 1
             self._silence_windows = 0
             self._last_voiced_end_s = end_s
-            if self._speech_windows == round(cfg.min_speech_s / WINDOW_S) and self.on_event:
-                self.on_event("speech_start", self._start_s)
+            if self._speech_windows == self._windows(cfg.start_s):
+                events.append(SpeechEvent("speech_start", end_s, self._onset_s))
+            if self._speech_windows == self._windows(cfg.confirm_s):
+                events.append(SpeechEvent("speech_confirmed", end_s, self._onset_s))
         else:
             self._silence_windows += 1
 
-        long_enough = self._speech_windows * WINDOW_S >= cfg.min_speech_s
         silence_done = self._silence_windows * WINDOW_S >= cfg.end_silence_s
         too_long = len(self._speech) * WINDOW_S >= cfg.max_utterance_s
         if not (silence_done or too_long):
-            return None
+            return events
 
         speech, self._speech = self._speech, []
         self._in_speech = False
         self._history.clear()
-        if not long_enough:
-            return None  # kısa gürültü
-        if self.on_event:
-            self.on_event("speech_end", self._last_voiced_end_s)
-        return Utterance(
+        voiced_s = self._speech_windows * WINDOW_S
+        if voiced_s < cfg.min_speech_s:
+            if self._speech_windows >= self._windows(cfg.start_s):
+                events.append(SpeechEvent("noise_end", end_s, self._onset_s))
+            return events
+        utterance = Utterance(
             samples=np.concatenate(speech),
             start_s=self._start_s,
+            onset_s=self._onset_s,
             speech_end_s=self._last_voiced_end_s,
             endpoint_s=end_s,
+            voiced_s=voiced_s,
         )
+        events.append(SpeechEvent("speech_end", end_s, self._onset_s, utterance))
+        return events

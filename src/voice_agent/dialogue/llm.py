@@ -1,17 +1,53 @@
 """LLM arayüzü. Sağlayıcıdan bağımsızdır; testler betikli bir sahte LLM kullanır."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Protocol
 
+from voice_agent.dialogue.cancel import CancelToken
 from voice_agent.dialogue.models import ConversationState, LLMDecision, LLMRequest, ToolSpec
 from voice_agent.dialogue.policy import ALLOWED_TOOLS
 from voice_agent.tools.schemas import TOOL_ARGS
 
 
 class LLM(Protocol):
-    def decide(self, request: LLMRequest) -> LLMDecision:
-        """Verilen duruma göre yanıt, araç çağrısı veya niyet üretir."""
+    def decide(self, request: LLMRequest, cancel: CancelToken | None = None) -> LLMDecision:
+        """Verilen duruma göre yanıt, araç çağrısı veya niyet üretir.
+
+        `cancel` iptal edilirse uygulama üretimi durdurmalı ve `TurnCancelled` fırlatmalıdır.
+        """
         ...
+
+
+class StreamingLLM:
+    """Akışlı sağlayıcılar için temel: çıktı parça parça gelir, her parçada iptal kontrol edilir.
+
+    İptal edilince akış üreteci kapatılır (`close`), sağlayıcı istemcisi bağlantıyı keser ve
+    üretim (ve çıktı token maliyeti) durur. Alt sınıflar `stream` ve `parse` yazar.
+    """
+
+    def __init__(self, on_tokens: Callable[[int], None] | None = None) -> None:
+        self.on_tokens = on_tokens
+
+    def stream(self, request: LLMRequest) -> Iterator[str]:
+        raise NotImplementedError
+
+    def parse(self, text: str) -> LLMDecision:
+        return LLMDecision.model_validate_json(text)
+
+    def decide(self, request: LLMRequest, cancel: CancelToken | None = None) -> LLMDecision:
+        chunks: list[str] = []
+        stream = self.stream(request)
+        try:
+            for chunk in stream:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                chunks.append(chunk)
+                if self.on_tokens:
+                    self.on_tokens(1)
+        finally:
+            if hasattr(stream, "close"):
+                stream.close()
+        return self.parse("".join(chunks))
 
 
 def tool_specs(state: ConversationState) -> list[ToolSpec]:
@@ -49,7 +85,7 @@ class ScriptedLLM:
         self._steps = list(steps)
         self.requests: list[LLMRequest] = []
 
-    def decide(self, request: LLMRequest) -> LLMDecision:
+    def decide(self, request: LLMRequest, cancel: CancelToken | None = None) -> LLMDecision:
         self.requests.append(request)
         if not self._steps:
             raise AssertionError("ScriptedLLM: beklenmeyen ek çağrı")

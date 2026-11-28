@@ -12,14 +12,17 @@ def tone(seconds: float, rate: int = 22_050) -> AudioClip:
 
 
 class FakeTTS:
+    """Her kelime için `seconds_per_word` sürelik ton üretir."""
+
     name = "fake-tts"
 
-    def __init__(self) -> None:
+    def __init__(self, seconds_per_word: float = 0.05) -> None:
         self.calls: list[str] = []
+        self.seconds_per_word = seconds_per_word
 
     def synthesize(self, text: str) -> AudioClip:
         self.calls.append(text)
-        return tone(0.05 * len(text.split()))
+        return tone(self.seconds_per_word * len(text.split()))
 
 
 class FakeSTT:
@@ -29,6 +32,8 @@ class FakeSTT:
 
     def __init__(self, texts: list[str]) -> None:
         self.texts = list(texts)
+        self.durations: list[float] = []
 
     def transcribe(self, clip: AudioClip) -> Transcription:
+        self.durations.append(clip.duration_s)
         return Transcription(text=self.texts.pop(0), audio_s=clip.duration_s, processing_s=0.01)

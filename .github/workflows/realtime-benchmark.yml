@@ -12,12 +12,19 @@ on:
       repeat:
         description: Diyalog tekrarı
         default: "3"
+      end_silence_ms:
+        description: Konuşma sonu sessizlik eşiği (ms)
+        default: "600"
+      barge_in_trials:
+        description: Araya girme denemesi
+        default: "10"
   push:
     paths:
       - "src/voice_agent/gateway/**"
       - "src/voice_agent/audio/**"
       - "src/voice_agent/telemetry/**"
       - "src/voice_agent/evaluation/realtime_bench.py"
+      - "src/voice_agent/evaluation/barge_in_bench.py"
       - "deploy/**"
       - "Dockerfile"
       - ".github/workflows/realtime-benchmark.yml"
@@ -28,6 +35,7 @@ jobs:
     timeout-minutes: 45
     env:
       STT_MODEL: ${{ github.event.inputs.stt_model || 'small' }}
+      END_SILENCE_MS: ${{ github.event.inputs.end_silence_ms || '600' }}
     steps:
       - uses: actions/checkout@v4
       - name: Yığını başlat
@@ -53,7 +61,9 @@ jobs:
         run: |
           uv run python -m voice_agent.evaluation.realtime_bench \
             --url ws://localhost:8000/ws/voice --prometheus http://localhost:9090 \
-            --repeat "${{ github.event.inputs.repeat || '3' }}" --out eval/reports/realtime
+            --repeat "${{ github.event.inputs.repeat || '3' }}" \
+            --barge-in-trials "${{ github.event.inputs.barge_in_trials || '10' }}" \
+            --out eval/reports/realtime
           cat eval/reports/realtime/realtime.md >> "$GITHUB_STEP_SUMMARY"
       - name: Grafana ekran görüntüsü
         run: |

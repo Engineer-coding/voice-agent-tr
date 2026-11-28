@@ -1,20 +1,28 @@
-"""WebSocket üzerinden sesli görüşme.
+"""WebSocket üzerinden sesli görüşme: tam çift yönlü, araya girilebilir.
 
 Protokol (`/ws/voice?session_id=...`):
 
 İstemci → sunucu
-- ikili çerçeve: 16 kHz, tek kanal, küçük endian 16 bit PCM (boyut serbest)
+- ikili çerçeve: 16 kHz, tek kanal, küçük endian 16 bit PCM (boyut serbest). İstemci asistan
+  konuşurken de göndermeye devam eder (yankı giderme istemcide açık).
 - `{"type": "text", "text": "..."}`: yazarak giriş (ör. telefon numarası)
 
 Sunucu → istemci (JSON)
 - `session`: oturum kimliği ve devam edip etmediği
-- `vad`: `speech_start` / `speech_end`
+- `vad`: `speech_start` / `speech_confirmed` / `speech_end` / `noise_end`
 - `transcript`: STT çıktısı
 - `reply`: asistanın tam yanıt metni
 - `audio`: ardından gelen ikili çerçevenin örnekleme hızı ve cümlesi; çerçeve 16 bit PCM
+- `pause`: müşteri konuşmaya başladı, oynatmayı hemen duraklat
+- `resume`: ses gürültü ya da kısa bir geri bildirimdi, kaldığın yerden devam et
+- `cancel`: araya girme onaylandı, kuyruktaki sesi at
 - `turn_end`: tur bitti, gecikme dökümü (`timings`)
 - `end`: görüşme bitti (temsilciye devir)
 - `error`: istemciye gösterilecek hata
+
+Araya girme iki adımlıdır (ADR 0006): `start_s` kadar konuşma asistanı duraklatır (tepki
+< 300 ms), `confirm_s` kadar konuşma turu iptal eder (LLM ve TTS durur). Arada konuşma biterse
+öksürük, gürültü veya "hı hı" sayılır ve asistan devam eder.
 """
 
 import asyncio
@@ -24,14 +32,19 @@ import logging
 import re
 import time
 import uuid
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
 
+import numpy as np
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from voice_agent.audio.io import AudioClip, float_to_pcm16, pcm16_to_float
 from voice_agent.audio.tts import split_sentences
-from voice_agent.audio.vad import SAMPLE_RATE, Endpointer, Utterance
+from voice_agent.audio.vad import SAMPLE_RATE, Endpointer, SpeechEvent, Utterance
 from voice_agent.dialogue.agent import DialogueAgent
+from voice_agent.dialogue.cancel import CancelToken, TurnCancelled
+from voice_agent.dialogue.models import ConversationState
 from voice_agent.gateway.engine import Engine
 from voice_agent.gateway.sessions import SessionStore
 from voice_agent.telemetry.metrics import TurnTimings, VoiceMetrics
@@ -39,26 +52,102 @@ from voice_agent.telemetry.metrics import TurnTimings, VoiceMetrics
 log = logging.getLogger(__name__)
 
 MAX_TEXT_CHARS = 500
+INTERRUPTED_MARK = "[müşteri sözünü kesti]"
 _SESSION_ID = re.compile(r"^[0-9a-f]{32}$")
-
-
-@dataclass(frozen=True)
-class _SpeechTurn:
-    utterance: Utterance
-    endpoint_at: float  # konuşma sonu kararının verildiği an (perf_counter)
-
-
-@dataclass(frozen=True)
-class _TextTurn:
-    text: str
-    received_at: float
-
-
-_Turn = _SpeechTurn | _TextTurn
 
 
 def valid_session_id(value: str | None) -> str | None:
     return value if value and _SESSION_ID.match(value) else None
+
+
+def merge_utterances(first: Utterance, second: Utterance) -> Utterance:
+    """Müşteri kısa bir aradan sonra cümlesine devam ettiyse iki parçayı tek tur yapar."""
+    return Utterance(
+        samples=np.concatenate([first.samples, second.samples]),
+        start_s=first.start_s,
+        onset_s=first.onset_s,
+        speech_end_s=second.speech_end_s,
+        endpoint_s=second.endpoint_s,
+        voiced_s=first.voiced_s + second.voiced_s,
+    )
+
+
+async def run_exclusive[T](lock: asyncio.Lock, fn: Callable[..., T], *args: Any) -> T:
+    """`fn`'i iş parçacığında, kilit altında çalıştırır.
+
+    Çağıran iptal edilirse iş parçacığı yarıda kesilemez; kilit iş bitene kadar tutulur ki
+    sonraki tur aynı modeli eşzamanlı kullanmasın (CPU çekirdekleri paylaşılmasın).
+    """
+
+    async def job() -> T:
+        async with lock:
+            return await asyncio.to_thread(fn, *args)
+
+    task = asyncio.ensure_future(job())
+    task.add_done_callback(_consume_exception)
+    return await asyncio.shield(task)
+
+
+def _consume_exception(task: "asyncio.Future[Any]") -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+@dataclass
+class _Turn:
+    task: "asyncio.Task[None]"
+    token: CancelToken
+    utterance: Utterance | None  # yazarak girişte None
+    snapshot: ConversationState
+    tool_count: int
+    audio_started: bool = False
+
+
+@dataclass
+class _Playback:
+    """İstemcideki oynatma kuyruğunun sunucu tarafı tahmini (duraklatma ve kesme için)."""
+
+    queued_end: float = 0.0  # kuyruğun biteceği an (perf_counter), duraklatılmamışken
+    paused_at: float | None = None
+    remaining_at_pause: float = 0.0
+    sentences: list[tuple[str, float]] = field(default_factory=list)  # (cümle, tahmini başlangıç)
+
+    def schedule(self, sentence: str, duration_s: float, now: float) -> None:
+        if self.paused_at is not None:
+            start = self.paused_at + self.remaining_at_pause
+            self.remaining_at_pause += duration_s
+        else:
+            start = max(now, self.queued_end)
+            self.queued_end = start + duration_s
+        self.sentences.append((sentence, start))
+
+    def playing(self, now: float) -> bool:
+        return self.paused_at is not None or self.queued_end > now
+
+    def pause(self, now: float) -> None:
+        if self.paused_at is None:
+            self.paused_at = now
+            self.remaining_at_pause = max(0.0, self.queued_end - now)
+
+    def resume(self, now: float) -> None:
+        if self.paused_at is not None:
+            shift = now - self.paused_at
+            self.sentences = [
+                (s, t + shift if t >= self.paused_at else t) for s, t in self.sentences
+            ]
+            self.queued_end = now + self.remaining_at_pause
+            self.paused_at = None
+
+    def spoken(self, now: float) -> list[str]:
+        """Oynatılmaya başlamış cümleler."""
+        cutoff = self.paused_at if self.paused_at is not None else now
+        return [s for s, start in self.sentences if start < cutoff]
+
+    def clear(self) -> None:
+        self.queued_end = 0.0
+        self.paused_at = None
+        self.remaining_at_pause = 0.0
+        self.sentences = []
 
 
 class VoiceSession:
@@ -79,12 +168,13 @@ class VoiceSession:
         self.session_id = session_id
         self.agent = agent
         self.resumed = resumed
-        self._queue: asyncio.Queue[_Turn] = asyncio.Queue()
         self._send_lock = asyncio.Lock()
-        self._endpointer = Endpointer(
-            engine.vad_factory(), engine.endpoint, on_event=self._on_vad_event
-        )
-        self._pending_events: list[dict[str, object]] = []
+        self._endpointer = Endpointer(engine.vad_factory(), engine.endpoint)
+        self._turn: _Turn | None = None
+        self._pending: Utterance | None = None  # iptal edilen turun sesi, devamıyla birleşir
+        self._agent_job: asyncio.Future[str] | None = None
+        self._playback = _Playback()
+        self._finished = asyncio.Event()
 
     @classmethod
     async def open(
@@ -115,9 +205,7 @@ class VoiceSession:
                 {"type": "audio", "sample_rate": clip.sample_rate, "text": sentence}
             )
             await self.ws.send_bytes(float_to_pcm16(clip.samples))
-
-    def _on_vad_event(self, name: str, at_s: float) -> None:
-        self._pending_events.append({"type": "vad", "state": name, "at": round(at_s, 3)})
+        self._playback.schedule(sentence, clip.duration_s, time.perf_counter())
 
     # --- ana döngü ---
 
@@ -126,21 +214,25 @@ class VoiceSession:
         await self._send_json(
             {"type": "session", "session_id": self.session_id, "resumed": self.resumed}
         )
-        worker = asyncio.create_task(self._worker())
         receiver = asyncio.create_task(self._receive_loop())
+        finished = asyncio.create_task(self._finished.wait())
         try:
             if not self.resumed:
                 greeting = self.agent.greet()
                 await self.store.save(self.session_id, self.agent.state)
                 await self._send_json({"type": "reply", "text": greeting})
-                await self._speak(greeting)
-            await asyncio.wait({worker, receiver}, return_when=asyncio.FIRST_COMPLETED)
-            if worker.done() and not receiver.done():
+                await self._speak(greeting, None)
+            await asyncio.wait({receiver, finished}, return_when=asyncio.FIRST_COMPLETED)
+            if finished.done() and not receiver.done():
                 await self.ws.close()  # görüşme bitti (temsilciye devir)
         except WebSocketDisconnect:
             pass
         finally:
-            for task in (worker, receiver):
+            tasks: list[asyncio.Future[Any]] = [receiver, finished]
+            if self._turn is not None:
+                self._turn.token.cancel()
+                tasks.append(self._turn.task)
+            for task in tasks:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, WebSocketDisconnect):
                     await task
@@ -151,18 +243,12 @@ class VoiceSession:
             if message["type"] == "websocket.disconnect":
                 return
             if (data := message.get("bytes")) is not None:
-                await self._on_audio(data)
+                received = time.perf_counter()
+                self._endpointer.gate_active = self._playback.playing(received)
+                for event in self._endpointer.feed(pcm16_to_float(data)):
+                    await self._on_speech(event, received)
             elif (text := message.get("text")) is not None:
                 await self._on_text(text)
-
-    async def _on_audio(self, data: bytes) -> None:
-        utterances = self._endpointer.feed(pcm16_to_float(data))
-        now = time.perf_counter()
-        for event in self._pending_events:
-            await self._send_json(event)
-        self._pending_events.clear()
-        for utterance in utterances:
-            await self._queue.put(_SpeechTurn(utterance, now))
 
     async def _on_text(self, raw: str) -> None:
         try:
@@ -174,50 +260,167 @@ class VoiceSession:
             await self._send_json({"type": "error", "message": "Bilinmeyen mesaj türü"})
             return
         text = str(payload.get("text", "")).strip()[:MAX_TEXT_CHARS]
-        if text:
-            await self._queue.put(_TextTurn(text, time.perf_counter()))
+        if not text:
+            return
+        if self._assistant_active():
+            await self._interrupt(merge=False)
+            await self._send_json({"type": "cancel"})
+        self._start_turn(None, text, time.perf_counter())
 
-    async def _worker(self) -> None:
-        while not self.agent.finished:
-            turn = await self._queue.get()
-            try:
-                await self._handle(turn)
-            except WebSocketDisconnect:
-                return
-            except Exception:
-                log.exception("Tur işlenemedi")
-                await self._send_json(
-                    {"type": "error", "message": "Bir sorun oluştu, lütfen tekrar söyleyin."}
-                )
-        await self._send_json({"type": "end"})
+    # --- sıra alma ve araya girme ---
+
+    def _assistant_active(self) -> bool:
+        return self._turn is not None or self._playback.playing(time.perf_counter())
+
+    async def _on_speech(self, event: SpeechEvent, received: float) -> None:
+        await self._send_json({"type": "vad", "state": event.kind, "at": round(event.at_s, 3)})
+        now = time.perf_counter()
+        match event.kind:
+            case "speech_start":
+                if self._playback.playing(now) and self._playback.paused_at is None:
+                    self._playback.pause(now)
+                    await self._send_json({"type": "pause"})
+                    reaction = event.detection_delay_s + (time.perf_counter() - received)
+                    self.metrics.barge_in_seconds.observe(reaction)
+                elif (
+                    self._turn is not None
+                    and not self._turn.audio_started
+                    and self._turn.utterance is not None
+                ):
+                    # Müşteri kısa bir aradan sonra devam ediyor: yanıtı hazırlamayı bırak,
+                    # bu konuşmayı yenisiyle birleştir.
+                    await self._interrupt(merge=True)
+            case "speech_confirmed":
+                if self._playback.paused_at is not None or (
+                    self._turn is not None and self._turn.utterance is None
+                ):
+                    await self._interrupt(merge=False)
+                    await self._send_json({"type": "cancel"})
+                    self.metrics.interruptions.labels(outcome="cancel").inc()
+            case "noise_end":
+                await self._resume_if_paused()
+                if self._pending is not None and self._turn is None:
+                    pending, self._pending = self._pending, None
+                    self._start_turn(pending, None, now)
+            case "speech_end":
+                assert event.utterance is not None
+                if self._playback.paused_at is not None:
+                    # Onaylanmadan biten kısa ses (ör. "hı hı", öksürük): asistan devam eder.
+                    await self._resume_if_paused()
+                    return
+                utterance = event.utterance
+                if self._pending is not None:
+                    utterance = merge_utterances(self._pending, utterance)
+                    self._pending = None
+                    self.metrics.interruptions.labels(outcome="merge").inc()
+                self._start_turn(utterance, None, now)
+
+    async def _resume_if_paused(self) -> None:
+        if self._playback.paused_at is not None:
+            self._playback.resume(time.perf_counter())
+            await self._send_json({"type": "resume"})
+            self.metrics.interruptions.labels(outcome="resume").inc()
+
+    async def _interrupt(self, merge: bool) -> None:
+        """Etkin turu iptal eder ve oynatılmamış sesi bırakır.
+
+        `merge`: tur henüz ses üretmeden iptal edildiyse durumu turdan önceki hâline döndür ve
+        konuşmayı sonrakiyle birleştirmek üzere sakla (araç çalıştıysa geri alınmaz).
+        """
+        now = time.perf_counter()
+        turn, self._turn = self._turn, None
+        if turn is not None:
+            turn.token.cancel()
+            turn.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await turn.task
+            await self._wait_agent_idle()
+            untouched = len(self.agent.state.tool_log) == turn.tool_count
+            if merge and not turn.audio_started and turn.utterance is not None and untouched:
+                self.agent.state = turn.snapshot
+                self._pending = turn.utterance
+        if self._playback.sentences:
+            self._mark_interrupted(self._playback.spoken(now))
+        self._playback.clear()
+        await self.store.save(self.session_id, self.agent.state)
+
+    def _mark_interrupted(self, spoken: list[str]) -> None:
+        """Müşterinin duymadığı kısmı geçmişten çıkarır; LLM yanıtın kesildiğini bilir."""
+        messages = self.agent.state.messages
+        if messages and messages[-1].role == "assistant":
+            heard = " ".join(spoken).strip()
+            content = f"{heard} {INTERRUPTED_MARK}".strip()
+            messages[-1] = messages[-1].model_copy(update={"content": content})
+
+    async def _wait_agent_idle(self) -> None:
+        """İptal edilen turun diyalog iş parçacığı bitmeden yeni tur durumu değiştirmesin."""
+        job = self._agent_job
+        if job is not None and not job.done():
+            await asyncio.wait({job})
 
     # --- tur ---
 
-    async def _handle(self, turn: _Turn) -> None:
-        if isinstance(turn, _SpeechTurn):
-            start = turn.endpoint_at
-            vad_s = turn.utterance.endpoint_delay_s
-            clip = AudioClip(turn.utterance.samples, SAMPLE_RATE)
-            async with self.engine.stt_lock:
-                transcription = await asyncio.to_thread(self.engine.stt.transcribe, clip)
-            text = transcription.text.strip()
+    def _start_turn(self, utterance: Utterance | None, text: str | None, started: float) -> None:
+        token = CancelToken()
+        snapshot = self.agent.state.model_copy(deep=True)
+        task = asyncio.create_task(self._run_turn(utterance, text, started, token))
+        self._turn = _Turn(
+            task=task,
+            token=token,
+            utterance=utterance,
+            snapshot=snapshot,
+            tool_count=len(snapshot.tool_log),
+        )
+
+    async def _run_turn(
+        self, utterance: Utterance | None, text: str | None, start: float, token: CancelToken
+    ) -> None:
+        try:
+            await self._turn_body(utterance, text, start, token)
+        except (asyncio.CancelledError, TurnCancelled):
+            raise asyncio.CancelledError from None
+        except WebSocketDisconnect:
+            return
+        except Exception:
+            log.exception("Tur işlenemedi")
+            await self._send_json(
+                {"type": "error", "message": "Bir sorun oluştu, lütfen tekrar söyleyin."}
+            )
+        finally:
+            if self._turn is not None and self._turn.token is token:
+                self._turn = None
+
+    async def _turn_body(
+        self, utterance: Utterance | None, text: str | None, start: float, token: CancelToken
+    ) -> None:
+        if utterance is not None:
+            vad_s = utterance.endpoint_delay_s
+            clip = AudioClip(utterance.samples, SAMPLE_RATE)
+            transcription = await run_exclusive(
+                self.engine.stt_lock, self.engine.stt.transcribe, clip
+            )
+            user_text = transcription.text.strip()
             source = "voice"
         else:
-            start = turn.received_at
             vad_s = 0.0
-            text = turn.text
+            user_text = text or ""
             source = "text"
         stt_done = time.perf_counter()
-        await self._send_json({"type": "transcript", "text": text, "source": source})
-        if not _has_words(text):
+        token.raise_if_cancelled()
+        await self._send_json({"type": "transcript", "text": user_text, "source": source})
+        if not _has_words(user_text):
             return  # gürültü ya da boş çıktı: yanıt verme
 
-        reply = await asyncio.to_thread(self.agent.handle, text)
+        await self._wait_agent_idle()
+        job = asyncio.ensure_future(asyncio.to_thread(self.agent.handle, user_text, token))
+        job.add_done_callback(_consume_exception)
+        self._agent_job = job
+        reply = await asyncio.shield(job)
         llm_done = time.perf_counter()
         await self.store.save(self.session_id, self.agent.state)
         await self._send_json({"type": "reply", "text": reply})
 
-        tts_first, first_audio_at = await self._speak(reply)
+        tts_first, first_audio_at = await self._speak(reply, token)
         timings = TurnTimings(
             vad=vad_s,
             stt=stt_done - start,
@@ -227,18 +430,24 @@ class VoiceSession:
         )
         self.metrics.observe(timings, source=source)
         await self._send_json({"type": "turn_end", "timings": timings.as_dict()})
+        if self.agent.finished:
+            await self._send_json({"type": "end"})
+            self._finished.set()
 
-    async def _speak(self, text: str) -> tuple[float, float]:
+    async def _speak(self, text: str, token: CancelToken | None) -> tuple[float, float]:
         """Yanıtı cümle cümle seslendirip gönderir. (ilk cümle TTS süresi, ilk ses anı) döner."""
         tts_first = 0.0
         first_audio_at = time.perf_counter()
         for i, sentence in enumerate(split_sentences(text)):
             started = time.perf_counter()
-            async with self.engine.tts_lock:
-                clip = await asyncio.to_thread(self.engine.tts.synthesize, sentence)
+            clip = await run_exclusive(self.engine.tts_lock, self.engine.tts.synthesize, sentence)
+            if token is not None:
+                token.raise_if_cancelled()
             if i == 0:
                 tts_first = time.perf_counter() - started
             await self._send_audio(clip, sentence)
+            if self._turn is not None and self._turn.token is token:
+                self._turn.audio_started = True
             if i == 0:
                 first_audio_at = time.perf_counter()
         return tts_first, first_audio_at

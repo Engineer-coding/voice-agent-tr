@@ -34,7 +34,9 @@ def _utterance_pcm(speech_s: float = 0.6, silence_s: float = 0.9) -> bytes:
 class Harness:
     def __init__(self, crm_http: HTTPClient) -> None:
         self.stt = FakeSTT([])
-        self.tts = FakeTTS()
+        # Çok kısa sesler: istemci oynatmayı hemen bitirmiş sayılır, testler araya girmeye
+        # takılmaz. Araya girme testleri uzun ses kullanır.
+        self.tts = FakeTTS(seconds_per_word=0.001)
         self.store = MemorySessionStore()
         self.engine = Engine(stt=self.stt, tts=self.tts, vad_factory=EnergyVAD, crm_http=crm_http)
         self.app = create_app(
@@ -106,7 +108,7 @@ def test_spoken_turn_runs_vad_stt_agent_tts(client: TestClient, harness: Harness
 
     kinds = [e["type"] for e in events]
     vad = [e["state"] for e in events if e["type"] == "vad"]
-    assert vad == ["speech_start", "speech_end"]
+    assert vad == ["speech_start", "speech_confirmed", "speech_end"]
     assert kinds.index("transcript") > kinds.index("vad")
     transcript = next(e for e in events if e["type"] == "transcript")
     assert transcript == {"type": "transcript", "text": IDENTITY, "source": "voice"}
@@ -159,8 +161,9 @@ def test_noise_and_empty_transcript_get_no_reply(client: TestClient, harness: Ha
         ws.receive_bytes()
         ws.send_bytes(_utterance_pcm(speech_s=0.1))  # kısa gürültü: tur yok
         ws.send_bytes(_utterance_pcm())  # STT boş döner: yanıt yok
+        events = _until(ws, "transcript")
         ws.send_json({"type": "text", "text": IDENTITY})
-        events = _until(ws, "turn_end")
+        events += _until(ws, "turn_end")
     transcripts = [e for e in events if e["type"] == "transcript"]
     assert [t["text"] for t in transcripts] == ["", IDENTITY]
     assert sum(e["type"] == "reply" for e in events) == 1
