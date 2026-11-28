@@ -116,6 +116,53 @@ def test_speech_over_assistant_pauses_then_cancels(client: TestClient, harness: 
     assert greeting.content == f"Merhaba, müşteri hizmetlerine hoş geldiniz. {INTERRUPTED_MARK}"
 
 
+def test_sustained_speech_cancels_before_customer_finishes(
+    client: TestClient, harness: Harness
+) -> None:
+    """Uzun araya girmede iptal, müşterinin cümlesi bitmeden gelir."""
+    harness.stt.texts = [IDENTITY]
+    with client.websocket_connect("/ws/voice") as ws:
+        _greeted(ws)
+        ws.send_bytes(_pcm(1.3))
+        events = _until(ws, "turn_end")
+
+    kinds = _kinds(events)
+    assert kinds.index("pause") < kinds.index("speech_sustained") < kinds.index("cancel")
+    assert kinds.index("cancel") < kinds.index("speech_end")
+    assert len(harness.stt.durations) == 1
+
+
+@pytest.mark.parametrize("heard", ["Evet.", "Hı hı", "tamam, tamam", ""])
+def test_short_backchannel_resumes_assistant(
+    client: TestClient, harness: Harness, heard: str
+) -> None:
+    """Onay eşiğini geçen ama kısa "Evet." asistanı kesmez; içerik STT ile kontrol edilir."""
+    harness.stt.texts = [heard]
+    with client.websocket_connect("/ws/voice") as ws:
+        _greeted(ws)
+        ws.send_bytes(_pcm(0.7))
+        events = _until(ws, "resume")
+
+    kinds = [k for k in _kinds(events) if k != "audio"]  # karşılamanın sonraki cümleleri
+    assert kinds == ["speech_start", "pause", "speech_confirmed", "speech_end", "resume"]
+    assert "transcript" not in kinds
+    assert 'voice_interruptions_total{outcome="resume"} 1.0' in client.get("/metrics").text
+
+
+def test_short_answer_over_assistant_becomes_turn(client: TestClient, harness: Harness) -> None:
+    """Kısa ama geri bildirim olmayan konuşma iptal eder ve STT tekrar çalışmadan tur olur."""
+    harness.stt.texts = [IDENTITY]
+    with client.websocket_connect("/ws/voice") as ws:
+        _greeted(ws)
+        ws.send_bytes(_pcm(0.7))
+        events = _until(ws, "turn_end")
+
+    kinds = _kinds(events)
+    assert kinds.index("speech_end") < kinds.index("cancel") < kinds.index("transcript")
+    assert next(e for e in events if e["type"] == "transcript")["text"] == IDENTITY
+    assert len(harness.stt.durations) == 1
+
+
 @pytest.mark.parametrize(("speech_s", "end_event"), [(0.2, "noise_end"), (0.35, "speech_end")])
 def test_cough_or_backchannel_resumes_assistant(
     client: TestClient, harness: Harness, speech_s: float, end_event: str

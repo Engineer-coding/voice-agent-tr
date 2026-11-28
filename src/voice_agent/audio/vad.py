@@ -90,7 +90,10 @@ class EndpointConfig:
     threshold: float = 0.5
     start_s: float = 0.2  # aday konuşma: asistan duraklatılır (araya girme tepkisi)
     min_speech_s: float = 0.25  # bundan kısa sesler (tık, nefes) tur sayılmaz
-    confirm_s: float = 0.5  # asistan konuşurken bu kadar konuşma araya girmeyi onaylar
+    confirm_s: float = 0.5  # bundan kısa ses ("hı hı", öksürük) konuşma sırasında yok sayılır
+    # Asistan konuşurken bu kadar konuşma, içerik beklenmeden yanıtı iptal eder. Arada kalan
+    # konuşmalar (ör. "Evet.") bitince çözülür: kısa geri bildirimse asistan devam eder.
+    sustained_s: float = 1.0
     end_silence_s: float = 0.6  # bu kadar sessizlik konuşmayı bitirir
     pre_roll_s: float = 0.3  # konuşma başından önce eklenen ses (ilk hece kesilmesin)
     max_utterance_s: float = 30.0  # Whisper penceresi
@@ -126,7 +129,8 @@ class SpeechEvent:
     """Konuşma durumu değişikliği.
 
     - `speech_start`: `start_s` kadar konuşma algılandı (aday; gürültü olabilir)
-    - `speech_confirmed`: `confirm_s` kadar konuşma (gerçek konuşma, araya girme onayı)
+    - `speech_confirmed`: `confirm_s` kadar konuşma (öksürük ve "hı hı" değil)
+    - `speech_sustained`: `sustained_s` kadar konuşma (geri bildirim değil, araya girme)
     - `speech_end`: konuşma bitti, `utterance` dolu
     - `noise_end`: aday konuşma `min_speech_s`e ulaşmadan bitti (öksürük, tık)
     """
@@ -210,6 +214,8 @@ class Endpointer:
                 events.append(SpeechEvent("speech_start", end_s, self._onset_s))
             if self._speech_windows == self._windows(cfg.confirm_s):
                 events.append(SpeechEvent("speech_confirmed", end_s, self._onset_s))
+            if self._speech_windows == self._windows(cfg.sustained_s):
+                events.append(SpeechEvent("speech_sustained", end_s, self._onset_s))
         else:
             self._silence_windows += 1
 

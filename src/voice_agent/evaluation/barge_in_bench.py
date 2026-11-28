@@ -31,20 +31,28 @@ BACKCHANNEL = "Evet."
 @dataclass
 class Trial:
     kind: str
-    pause_s: float | None = None  # başlangıç → pause
+    pause_s: float | None = None  # başlangıç → pause (yankı denemelerinde başlangıç yok)
     cancel_s: float | None = None
     resumed: bool = False
     events: list[str] = field(default_factory=list)
 
     @property
     def outcome(self) -> str:
-        if self.cancel_s is not None:
+        if self.cancelled:
             return "cancel"
         if self.resumed:
             return "pause→resume"
-        if self.pause_s is not None:
+        if self.paused:
             return "pause"
         return "yok"
+
+    @property
+    def paused(self) -> bool:
+        return "pause" in self.events
+
+    @property
+    def cancelled(self) -> bool:
+        return "cancel" in self.events
 
 
 def _onset(samples: np.ndarray, threshold: float = 0.02) -> int:
@@ -183,7 +191,8 @@ def to_markdown(trials: list[Trial]) -> str:
         "## Araya girme",
         "",
         "Asistanın karşılaması çalınırken (1,5 sn sonra) istemci mikrofonuna ses eklendi. "
-        "Süreler saniye, sesin başlangıcından itibaren istemcide ölçüldü.",
+        "Süreler saniye, sesin başlangıcından (ilk örnek > 0,02) itibaren istemcide ölçüldü. "
+        "Duraklat / İptal / Devam: olayı alan deneme sayısı.",
         "",
         "| Ses | Deneme | Duraklat | İptal | Devam | Tepki p50 | Tepki p95 | İptal p50 |",
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -193,7 +202,8 @@ def to_markdown(trials: list[Trial]) -> str:
         pauses = [t.pause_s for t in group if t.pause_s is not None]
         cancels = [t.cancel_s for t in group if t.cancel_s is not None]
         lines.append(
-            f"| {kind} | {len(group)} | {len(pauses)} | {len(cancels)} "
+            f"| {kind} | {len(group)} | {sum(t.paused for t in group)} "
+            f"| {sum(t.cancelled for t in group)} "
             f"| {sum(t.resumed for t in group)} | {_p(pauses, 50)} | {_p(pauses, 95)} "
             f"| {_p(cancels, 50)} |"
         )

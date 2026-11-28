@@ -1,6 +1,7 @@
 """Sesli WebSocket uçtan uca testleri: sahte STT/TTS, enerji tabanlı VAD, süreç içi sahte CRM."""
 
 import json
+import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -159,6 +160,7 @@ def test_noise_and_empty_transcript_get_no_reply(client: TestClient, harness: Ha
     with _open(client)() as ws:
         _until(ws, "audio")
         ws.receive_bytes()
+        time.sleep(0.05)  # karşılama çalınırken boş çıktı geri bildirim sayılır (asistan sürer)
         ws.send_bytes(_utterance_pcm(speech_s=0.1))  # kısa gürültü: tur yok
         ws.send_bytes(_utterance_pcm())  # STT boş döner: yanıt yok
         events = _until(ws, "transcript")

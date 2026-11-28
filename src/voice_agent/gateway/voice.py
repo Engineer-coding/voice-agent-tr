@@ -9,7 +9,7 @@ Protokol (`/ws/voice?session_id=...`):
 
 Sunucu → istemci (JSON)
 - `session`: oturum kimliği ve devam edip etmediği
-- `vad`: `speech_start` / `speech_confirmed` / `speech_end` / `noise_end`
+- `vad`: `speech_start` / `speech_confirmed` / `speech_sustained` / `speech_end` / `noise_end`
 - `transcript`: STT çıktısı
 - `reply`: asistanın tam yanıt metni
 - `audio`: ardından gelen ikili çerçevenin örnekleme hızı ve cümlesi; çerçeve 16 bit PCM
@@ -21,8 +21,10 @@ Sunucu → istemci (JSON)
 - `error`: istemciye gösterilecek hata
 
 Araya girme iki adımlıdır (ADR 0006): `start_s` kadar konuşma asistanı duraklatır (tepki
-< 300 ms), `confirm_s` kadar konuşma turu iptal eder (LLM ve TTS durur). Arada konuşma biterse
-öksürük, gürültü veya "hı hı" sayılır ve asistan devam eder.
+< 300 ms), `sustained_s` kadar konuşma turu iptal eder (LLM ve TTS durur). Konuşma `confirm_s`e
+ulaşmadan biterse öksürük, gürültü sayılır ve asistan devam eder. `confirm_s` ile `sustained_s`
+arasında biten konuşma çözülür: "evet", "tamam" gibi kısa geri bildirimse asistan devam eder,
+değilse tur iptal edilir ve bu konuşma yeni tur olur.
 """
 
 import asyncio
@@ -291,12 +293,13 @@ class VoiceSession:
                     # bu konuşmayı yenisiyle birleştir.
                     await self._interrupt(merge=True)
             case "speech_confirmed":
-                if self._playback.paused_at is not None or (
+                if self._playback.paused_at is None and (
                     self._turn is not None and self._turn.utterance is None
                 ):
-                    await self._interrupt(merge=False)
-                    await self._send_json({"type": "cancel"})
-                    self.metrics.interruptions.labels(outcome="cancel").inc()
+                    await self._cancel()  # yazılı soru işlenirken müşteri konuşmaya başladı
+            case "speech_sustained":
+                if self._playback.paused_at is not None:
+                    await self._cancel()
             case "noise_end":
                 await self._resume_if_paused()
                 if self._pending is not None and self._turn is None:
@@ -304,16 +307,35 @@ class VoiceSession:
                     self._start_turn(pending, None, now)
             case "speech_end":
                 assert event.utterance is not None
-                if self._playback.paused_at is not None:
-                    # Onaylanmadan biten kısa ses (ör. "hı hı", öksürük): asistan devam eder.
-                    await self._resume_if_paused()
-                    return
                 utterance = event.utterance
+                transcript: str | None = None
+                if self._playback.paused_at is not None:
+                    if utterance.voiced_s < self._endpointer.config.confirm_s:
+                        await self._resume_if_paused()  # öksürük, "hı hı"
+                        return
+                    # Kısa konuşma: içeriğe bak. Geri bildirimse asistan devam eder.
+                    clip = AudioClip(utterance.samples, SAMPLE_RATE)
+                    started = time.perf_counter()
+                    result = await run_exclusive(
+                        self.engine.stt_lock, self.engine.stt.transcribe, clip
+                    )
+                    transcript = result.text.strip()
+                    if is_backchannel(transcript):
+                        await self._resume_if_paused()
+                        return
+                    await self._cancel()
+                    self._start_turn(utterance, None, started, transcript=transcript)
+                    return
                 if self._pending is not None:
                     utterance = merge_utterances(self._pending, utterance)
                     self._pending = None
                     self.metrics.interruptions.labels(outcome="merge").inc()
                 self._start_turn(utterance, None, now)
+
+    async def _cancel(self) -> None:
+        await self._interrupt(merge=False)
+        await self._send_json({"type": "cancel"})
+        self.metrics.interruptions.labels(outcome="cancel").inc()
 
     async def _resume_if_paused(self) -> None:
         if self._playback.paused_at is not None:
@@ -360,10 +382,17 @@ class VoiceSession:
 
     # --- tur ---
 
-    def _start_turn(self, utterance: Utterance | None, text: str | None, started: float) -> None:
+    def _start_turn(
+        self,
+        utterance: Utterance | None,
+        text: str | None,
+        started: float,
+        transcript: str | None = None,
+    ) -> None:
+        """`transcript`: araya girme kararında çözülmüş konuşma; STT tekrar çalışmaz."""
         token = CancelToken()
         snapshot = self.agent.state.model_copy(deep=True)
-        task = asyncio.create_task(self._run_turn(utterance, text, started, token))
+        task = asyncio.create_task(self._run_turn(utterance, text, started, token, transcript))
         self._turn = _Turn(
             task=task,
             token=token,
@@ -373,10 +402,15 @@ class VoiceSession:
         )
 
     async def _run_turn(
-        self, utterance: Utterance | None, text: str | None, start: float, token: CancelToken
+        self,
+        utterance: Utterance | None,
+        text: str | None,
+        start: float,
+        token: CancelToken,
+        transcript: str | None,
     ) -> None:
         try:
-            await self._turn_body(utterance, text, start, token)
+            await self._turn_body(utterance, text, start, token, transcript)
         except (asyncio.CancelledError, TurnCancelled):
             raise asyncio.CancelledError from None
         except WebSocketDisconnect:
@@ -391,15 +425,22 @@ class VoiceSession:
                 self._turn = None
 
     async def _turn_body(
-        self, utterance: Utterance | None, text: str | None, start: float, token: CancelToken
+        self,
+        utterance: Utterance | None,
+        text: str | None,
+        start: float,
+        token: CancelToken,
+        transcript: str | None,
     ) -> None:
         if utterance is not None:
             vad_s = utterance.endpoint_delay_s
-            clip = AudioClip(utterance.samples, SAMPLE_RATE)
-            transcription = await run_exclusive(
-                self.engine.stt_lock, self.engine.stt.transcribe, clip
-            )
-            user_text = transcription.text.strip()
+            if transcript is None:
+                clip = AudioClip(utterance.samples, SAMPLE_RATE)
+                transcription = await run_exclusive(
+                    self.engine.stt_lock, self.engine.stt.transcribe, clip
+                )
+                transcript = transcription.text.strip()
+            user_text = transcript
             source = "voice"
         else:
             vad_s = 0.0
@@ -455,6 +496,41 @@ class VoiceSession:
 
 # Whisper'ın Türkçede sessizlik ve gürültüde sık uydurduğu altyazı kalıpları.
 _HALLUCINATIONS = ("altyazı m.k", "abone olmayı unutmayın", "izlediğiniz için teşekkürler")
+
+
+# Asistanı kesmeden dinlediğini gösteren kısa geri bildirimler.
+BACKCHANNELS = frozenset(
+    {
+        "evet",
+        "he",
+        "hı",
+        "hıhı",
+        "hı hı",
+        "hm",
+        "hmm",
+        "ım",
+        "aha",
+        "tamam",
+        "peki",
+        "anladım",
+        "doğru",
+        "tabii",
+        "tabi",
+        "olur",
+        "evet evet",
+        "tamam tamam",
+        "anlıyorum",
+        "öyle",
+    }
+)
+
+
+def is_backchannel(text: str) -> bool:
+    """Boş çıktı (gürültü) ya da yalnızca geri bildirim sözcükleri."""
+    words = re.sub(r"[^\w\s]", " ", text.lower()).split()
+    if not words or not _has_words(text):
+        return True
+    return " ".join(words) in BACKCHANNELS or all(w in BACKCHANNELS for w in words)
 
 
 def _has_words(text: str) -> bool:

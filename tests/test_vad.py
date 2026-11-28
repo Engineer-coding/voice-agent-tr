@@ -48,7 +48,12 @@ def test_detects_one_utterance_and_end_of_speech() -> None:
     assert u.duration_s == pytest.approx(1.0 + 0.3 + 0.6, abs=0.07)
     assert u.onset_s == pytest.approx(1.0, abs=0.04)
     assert u.voiced_s == pytest.approx(1.0, abs=0.04)
-    assert [e.kind for e in events] == ["speech_start", "speech_confirmed", "speech_end"]
+    assert [e.kind for e in events] == [
+        "speech_start",
+        "speech_confirmed",
+        "speech_sustained",
+        "speech_end",
+    ]
     start, confirmed = events[0], events[1]
     assert start.detection_delay_s == pytest.approx(0.2, abs=0.04)  # araya girme tepkisi
     assert confirmed.detection_delay_s == pytest.approx(0.5, abs=0.04)
