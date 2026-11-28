@@ -101,6 +101,13 @@ class EndpointConfig:
     # sızan asistan sesi (kalıntı yankı) araya girme tetiklemesin. Mikrofona konuşan müşteri
     # tipik olarak -35..-10 dBFS'tir.
     barge_in_gate_dbfs: float = -45.0
+    # Kalıntı yankı bazen sabit kapıyı aşar. Asistan konuşurken müşteri konuşmuyorken ölçülen
+    # mikrofon seviyesinin (son `echo_window_s`, p90) bu kadar üstü konuşma sayılır.
+    # Taban en fazla `echo_max_floor_dbfs`e çıkar: kapı en çok -22 dBFS olur, böylece asistan
+    # konuşmaya başlarken konuşan müşteri tabanı kendi seviyesine çekip susturulamaz.
+    echo_margin_db: float = 8.0
+    echo_window_s: float = 1.5
+    echo_max_floor_dbfs: float = -30.0
 
 
 @dataclass(frozen=True)
@@ -164,10 +171,21 @@ class Endpointer:
         self._silence_windows = 0
         self._last_voiced_end_s = 0.0
         self.gate_active = False  # oturum, asistan konuşurken açar
+        self._echo_levels: deque[float] = deque(maxlen=self._windows(self.config.echo_window_s))
 
     @property
     def in_speech(self) -> bool:
         return self._in_speech
+
+    @property
+    def barge_in_gate_dbfs(self) -> float:
+        """Asistan konuşurken konuşma sayılmak için gereken en düşük pencere seviyesi."""
+        gate = self.config.barge_in_gate_dbfs
+        if self._echo_levels:
+            floor = float(np.percentile(np.fromiter(self._echo_levels, float), 90))
+            floor = min(floor, self.config.echo_max_floor_dbfs)
+            gate = max(gate, floor + self.config.echo_margin_db)
+        return gate
 
     def feed(self, samples: FloatArray) -> list[SpeechEvent]:
         self._buffer = np.concatenate([self._buffer, samples.astype(np.float32)])
@@ -186,8 +204,14 @@ class Endpointer:
         self._processed += 1
         end_s = self._processed * WINDOW_S
         voiced = self.vad.probability(window) >= cfg.threshold
-        if voiced and self.gate_active and rms_dbfs(window) < cfg.barge_in_gate_dbfs:
-            voiced = False
+        if self.gate_active:
+            level = rms_dbfs(window)
+            if not self._in_speech:
+                # Konuşma sırasında taban sabit kalır. Pencere kararından önce eklenir: asistan
+                # sesinin ilk penceresi de (taban henüz yokken) yankı sayılır.
+                self._echo_levels.append(level)
+            if voiced and level < self.barge_in_gate_dbfs:
+                voiced = False
         events: list[SpeechEvent] = []
 
         if not self._in_speech:

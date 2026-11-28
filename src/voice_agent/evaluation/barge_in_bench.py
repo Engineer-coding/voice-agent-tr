@@ -87,13 +87,15 @@ async def _trial(url: str, kind: str, inject: np.ndarray | None, echo_gain: floa
     onset_at: float | None = None
     first_audio_at: float | None = None
     echo = np.zeros(0, dtype=np.float32)
+    echo_pos = 0  # çalınan asistan sesinin konumu; duraklatmada ilerlemez
+    paused = False
     rate = 22_050
     stop = asyncio.Event()
 
     async with connect(url, max_size=2**24) as ws:
 
         async def reader() -> None:
-            nonlocal first_audio_at, echo, rate
+            nonlocal first_audio_at, echo, echo_pos, paused, rate
             while not stop.is_set():
                 try:
                     raw = await asyncio.wait_for(ws.recv(), 0.5)
@@ -120,8 +122,10 @@ async def _trial(url: str, kind: str, inject: np.ndarray | None, echo_gain: floa
                         trial.cancel_s = since
                     elif kind_ == "resume":
                         trial.resumed = True
+                    paused = kind_ == "pause"
                     if kind_ == "cancel":
                         echo = np.zeros(0, dtype=np.float32)  # istemci kuyruğu attı
+                        echo_pos = 0
 
         task = asyncio.create_task(reader())
         start = time.perf_counter()
@@ -152,11 +156,11 @@ async def _trial(url: str, kind: str, inject: np.ndarray | None, echo_gain: floa
                 if onset_at is None and inject_pos <= onset_idx < inject_pos + WINDOW:
                     onset_at = time.perf_counter()
                 inject_pos += WINDOW
-            if echo_gain is not None and first_audio_at is not None:
-                # Asistan sesi, alındığı andan itibaren çalınıyormuş gibi mikrofona sızar.
-                offset = int((now - first_audio_at) * SAMPLE_RATE)
-                part = echo[offset : offset + WINDOW]
+            if echo_gain is not None and not paused:
+                # Çalınan asistan sesi mikrofona sızar; istemci duraklatınca yankı da durur.
+                part = echo[echo_pos : echo_pos + WINDOW]
                 window[: part.size] += part
+                echo_pos += part.size
             await ws.send(float_to_pcm16(window))
             sent += 1
             await asyncio.sleep(max(0.0, start + sent * WINDOW / SAMPLE_RATE - time.perf_counter()))
@@ -177,6 +181,9 @@ async def run_trials(url: str, tts: TTS, speech_trials: int, noise_trials: int) 
             trials.append(await _trial(url, name, clip, None))
         trials.append(await _trial(url, f'kısa geri bildirim ("{BACKCHANNEL}")', backchannel, None))
         trials.append(await _trial(url, "kalıntı yankı (-30 dB)", None, 10 ** (-30 / 20)))
+        trials.append(
+            await _trial(url, "konuşma + kalıntı yankı (-30 dB)", speech, 10 ** (-30 / 20))
+        )
     trials.append(await _trial(url, "yankı giderme yok (-12 dB)", None, 10 ** (-12 / 20)))
     return trials
 

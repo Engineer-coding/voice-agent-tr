@@ -133,3 +133,18 @@ def test_quiet_echo_is_ignored_while_assistant_speaks() -> None:
     loud = Endpointer(EnergyVAD(threshold_db=-70))
     loud.gate_active = True
     assert len(_utterances(loud.feed(np.concatenate([_speech(1.0), _silence(1.0)])))) == 1
+
+
+def test_residual_echo_above_fixed_gate_is_learned() -> None:
+    """Sabit kapıyı aşan yankı (-35 dBFS) tabanı yükseltir; üstüne gelen konuşma algılanır."""
+    tone_ = _speech(3.0)
+    echo = (tone_ / np.sqrt(np.mean(np.square(tone_))) * 10 ** (-35 / 20)).astype(np.float32)
+    ep = Endpointer(EnergyVAD(threshold_db=-70))
+    ep.gate_active = True
+    assert ep.feed(echo[: int(0.5 * SAMPLE_RATE)]) == []  # öğrenme
+    assert ep.feed(echo[int(0.5 * SAMPLE_RATE) :]) == []
+    assert ep.barge_in_gate_dbfs == pytest.approx(-35 + 8, abs=1)
+
+    speech = _speech(1.0) + echo[:SAMPLE_RATE]  # ~-13 dBFS konuşma
+    events = ep.feed(np.concatenate([speech, echo[:SAMPLE_RATE]]))
+    assert [e.kind for e in events][:2] == ["speech_start", "speech_confirmed"]
