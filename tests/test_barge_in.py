@@ -92,7 +92,7 @@ def test_speech_over_assistant_pauses_then_cancels(client: TestClient, harness: 
     harness.stt.texts = [IDENTITY]
     with client.websocket_connect("/ws/voice") as ws:
         session_id = _greeted(ws)
-        ws.send_bytes(_pcm(0.8))
+        ws.send_bytes(_pcm(1.2))  # sustained_s üstü: içerik beklenmeden iptal
         events = _until(ws, "turn_end")
 
     kinds = _kinds(events)
@@ -158,7 +158,8 @@ def test_short_answer_over_assistant_becomes_turn(client: TestClient, harness: H
         events = _until(ws, "turn_end")
 
     kinds = _kinds(events)
-    assert kinds.index("speech_end") < kinds.index("cancel") < kinds.index("transcript")
+    assert kinds.index("speech_end") < kinds.index("resume")  # STT beklenmez
+    assert kinds.index("resume") < kinds.index("cancel") < kinds.index("transcript")
     assert next(e for e in events if e["type"] == "transcript")["text"] == IDENTITY
     assert len(harness.stt.durations) == 1
 

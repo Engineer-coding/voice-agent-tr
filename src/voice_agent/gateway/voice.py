@@ -23,8 +23,8 @@ Sunucu → istemci (JSON)
 Araya girme iki adımlıdır (ADR 0006): `start_s` kadar konuşma asistanı duraklatır (tepki
 < 300 ms), `sustained_s` kadar konuşma turu iptal eder (LLM ve TTS durur). Konuşma `confirm_s`e
 ulaşmadan biterse öksürük, gürültü sayılır ve asistan devam eder. `confirm_s` ile `sustained_s`
-arasında biten konuşma çözülür: "evet", "tamam" gibi kısa geri bildirimse asistan devam eder,
-değilse tur iptal edilir ve bu konuşma yeni tur olur.
+arasında biten konuşmada asistan devam eder ve konuşma arka planda çözülür: "evet", "tamam"
+gibi geri bildirim değilse yanıt kesilir ve bu konuşma yeni tur olur.
 """
 
 import asyncio
@@ -177,6 +177,7 @@ class VoiceSession:
         self._agent_job: asyncio.Future[str] | None = None
         self._playback = _Playback()
         self._finished = asyncio.Event()
+        self._check: asyncio.Task[None] | None = None  # kısa konuşmanın içerik kontrolü
 
     @classmethod
     async def open(
@@ -234,6 +235,8 @@ class VoiceSession:
             if self._turn is not None:
                 self._turn.token.cancel()
                 tasks.append(self._turn.task)
+            if self._check is not None:
+                tasks.append(self._check)
             for task in tasks:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, WebSocketDisconnect):
@@ -308,29 +311,32 @@ class VoiceSession:
             case "speech_end":
                 assert event.utterance is not None
                 utterance = event.utterance
-                transcript: str | None = None
                 if self._playback.paused_at is not None:
                     if utterance.voiced_s < self._endpointer.config.confirm_s:
                         await self._resume_if_paused()  # öksürük, "hı hı"
                         return
-                    # Kısa konuşma: içeriğe bak. Geri bildirimse asistan devam eder.
-                    clip = AudioClip(utterance.samples, SAMPLE_RATE)
-                    started = time.perf_counter()
-                    result = await run_exclusive(
-                        self.engine.stt_lock, self.engine.stt.transcribe, clip
-                    )
-                    transcript = result.text.strip()
-                    if is_backchannel(transcript):
-                        await self._resume_if_paused()
-                        return
-                    await self._cancel()
-                    self._start_turn(utterance, None, started, transcript=transcript)
+                    # Kısa konuşma: çoğunlukla "evet", "tamam" gibi geri bildirimdir. STT ~2 sn
+                    # sürdüğü için asistan beklemeden devam eder; içerik geri bildirim değilse
+                    # yanıt o zaman kesilir ve konuşma yeni tur olur.
+                    await self._resume_if_paused()
+                    self._check = asyncio.create_task(self._check_short_speech(utterance))
                     return
                 if self._pending is not None:
                     utterance = merge_utterances(self._pending, utterance)
                     self._pending = None
                     self.metrics.interruptions.labels(outcome="merge").inc()
                 self._start_turn(utterance, None, now)
+
+    async def _check_short_speech(self, utterance: Utterance) -> None:
+        started = time.perf_counter()
+        clip = AudioClip(utterance.samples, SAMPLE_RATE)
+        result = await run_exclusive(self.engine.stt_lock, self.engine.stt.transcribe, clip)
+        transcript = result.text.strip()
+        if is_backchannel(transcript):
+            return
+        if self._assistant_active():
+            await self._cancel()
+        self._start_turn(utterance, None, started, transcript=transcript)
 
     async def _cancel(self) -> None:
         await self._interrupt(merge=False)
