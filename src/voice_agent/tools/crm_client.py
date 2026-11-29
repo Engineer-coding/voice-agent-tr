@@ -11,6 +11,7 @@ from voice_agent.tools.schemas import (
     Package,
     PackageChange,
     Ticket,
+    VoiceprintStatus,
 )
 
 
@@ -41,6 +42,7 @@ class HTTPClient(Protocol):
 
     def get(self, url: str, *, params: Any = None) -> HTTPResponse: ...
     def post(self, url: str, *, json: Any = None) -> HTTPResponse: ...
+    def put(self, url: str, *, json: Any = None) -> HTTPResponse: ...
 
 
 class CRMClient:
@@ -59,6 +61,25 @@ class CRMClient:
     def verify_identity(self, phone: str, birth_date: str) -> IdentityResult:
         r = self._http.post("/identity/verify", json={"phone": phone, "birth_date": birth_date})
         return IdentityResult.model_validate(self._check(r).json())
+
+    def verify_voice(self, phone: str, embedding: list[float], model: str) -> IdentityResult:
+        r = self._http.post(
+            "/identity/verify-voice",
+            json={"phone": phone, "embedding": embedding, "model": model},
+        )
+        return IdentityResult.model_validate(self._check(r).json())
+
+    def voiceprint_status(self, customer_id: str) -> VoiceprintStatus:
+        r = self._http.get(f"/customers/{customer_id}/voiceprint")
+        return VoiceprintStatus.model_validate(self._check(r).json())
+
+    def enroll_voice(
+        self, customer_id: str, embedding: list[float], model: str
+    ) -> VoiceprintStatus:
+        r = self._http.put(
+            f"/customers/{customer_id}/voiceprint", json={"embedding": embedding, "model": model}
+        )
+        return VoiceprintStatus.model_validate(self._check(r).json())
 
     def get_customer(self, customer_id: str) -> Customer:
         r = self._http.get(f"/customers/{customer_id}")

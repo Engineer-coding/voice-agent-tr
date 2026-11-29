@@ -1,5 +1,6 @@
 """Sahte CRM HTTP API'si."""
 
+import math
 import os
 from datetime import date, timedelta
 from pathlib import Path
@@ -17,12 +18,26 @@ from mock_crm.models import (
     PackageChangeResponse,
     Ticket,
     TicketRequest,
+    VoiceEnrollRequest,
+    VoiceprintStatus,
+    VoiceVerifyRequest,
+    VoiceVerifyResponse,
 )
 
 TICKET_CATEGORIES = {"modem", "baglanti", "hiz", "mobil_sebeke", "diger"}
 
 
-def create_app(repo: CRMRepository) -> FastAPI:
+# Kosinüs benzerliği eşiği; seçimi ve ölçümü ADR 0007'de.
+DEFAULT_VOICE_THRESHOLD = 0.5
+
+
+def cosine(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return dot / norm if norm else 0.0
+
+
+def create_app(repo: CRMRepository, voice_threshold: float = DEFAULT_VOICE_THRESHOLD) -> FastAPI:
     app = FastAPI(title="mock-crm")
 
     def _customer_or_404(customer_id: str) -> Customer:
@@ -41,6 +56,43 @@ def create_app(repo: CRMRepository) -> FastAPI:
         if customer is None:
             return IdentityResponse(verified=False)
         return IdentityResponse(verified=True, customer_id=customer.id, customer_name=customer.name)
+
+    @app.post("/identity/verify-voice")
+    def verify_voice(request: VoiceVerifyRequest) -> VoiceVerifyResponse:
+        """Ses izini CRM içinde karşılaştırır; kayıtlı ses izi istemciye hiç dönmez.
+
+        Müşteri yoksa, ses izi yoksa ya da model farklıysa yanıt aynıdır (bilgi sızdırmaz).
+        """
+        customer = repo.find_customer_by_phone(request.phone)
+        stored = repo.get_voiceprint(customer.id) if customer else None
+        if customer is None or stored is None:
+            return VoiceVerifyResponse(verified=False)
+        embedding, model = stored
+        if model != request.model or len(embedding) != len(request.embedding):
+            return VoiceVerifyResponse(verified=False)
+        if cosine(embedding, request.embedding) < voice_threshold:
+            return VoiceVerifyResponse(verified=False)
+        return VoiceVerifyResponse(
+            verified=True, customer_id=customer.id, customer_name=customer.name
+        )
+
+    @app.get("/customers/{customer_id}/voiceprint")
+    def voiceprint_status(customer_id: str) -> VoiceprintStatus:
+        _customer_or_404(customer_id)
+        return repo.voiceprint_status(customer_id)
+
+    @app.put("/customers/{customer_id}/voiceprint")
+    def enroll_voice(customer_id: str, request: VoiceEnrollRequest) -> VoiceprintStatus:
+        """Rıza alındıktan sonra çağrılır; rıza zamanı kaydedilir."""
+        _customer_or_404(customer_id)
+        repo.set_voiceprint(customer_id, request.embedding, request.model)
+        return repo.voiceprint_status(customer_id)
+
+    @app.delete("/customers/{customer_id}/voiceprint", status_code=204)
+    def delete_voiceprint(customer_id: str) -> None:
+        """Rızanın geri alınması: ses izi silinir (KVKK md. 7)."""
+        _customer_or_404(customer_id)
+        repo.delete_voiceprint(customer_id)
 
     @app.get("/customers/{customer_id}")
     def get_customer(customer_id: str) -> Customer:
@@ -98,4 +150,7 @@ def default_app() -> FastAPI:
 
         db_path.parent.mkdir(parents=True, exist_ok=True)
         seed(db_path)
-    return create_app(CRMRepository(db_path))
+    repo = CRMRepository(db_path)
+    repo.create_schema()  # eski veritabanlarına yeni tabloları ekler
+    threshold = float(os.environ.get("VOICE_THRESHOLD", DEFAULT_VOICE_THRESHOLD))
+    return create_app(repo, voice_threshold=threshold)

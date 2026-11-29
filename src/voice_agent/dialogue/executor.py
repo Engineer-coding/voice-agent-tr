@@ -12,11 +12,13 @@ from voice_agent.tools.schemas import (
     TOOL_ARGS,
     ChangePackageArgs,
     CreateFaultTicketArgs,
+    EnrollVoiceArgs,
     GetBillArgs,
     SelectPackageArgs,
     ToolName,
     TransferToAgentArgs,
     VerifyIdentityArgs,
+    VerifyVoiceArgs,
 )
 
 MAX_AUTH_FAILURES = 3
@@ -38,7 +40,7 @@ class ToolExecutor:
         uygun bir yanıt verebilsin.
         """
         log = ToolLogEntry(
-            name=call.name, arguments=call.arguments, initiator=initiator, allowed=False
+            name=call.name, arguments=_redact(call.arguments), initiator=initiator, allowed=False
         )
         state.tool_log.append(log)
         try:
@@ -66,6 +68,7 @@ class ToolExecutor:
                 identity = self.crm.verify_identity(args.phone, args.birth_date.isoformat())
                 if identity.verified:
                     state.authenticated = True
+                    state.auth_method = "birth_date"
                     state.customer_id = identity.customer_id
                     state.customer_name = identity.customer_name
                     state.phase = Phase.INTENT
@@ -77,6 +80,23 @@ class ToolExecutor:
                     "verified": False,
                     "remaining_attempts": MAX_AUTH_FAILURES - state.auth_failures,
                 }
+            case ToolName.VERIFY_VOICE, VerifyVoiceArgs():
+                state.voice_attempted = True
+                identity = self.crm.verify_voice(args.phone, args.embedding, args.model)
+                if identity.verified:
+                    state.authenticated = True
+                    state.auth_method = "voice"
+                    state.customer_id = identity.customer_id
+                    state.customer_name = identity.customer_name
+                    state.phase = Phase.INTENT
+                    return {"verified": True, "customer_name": identity.customer_name}
+                # Başarısız ses denemesi kimlik hakkından düşmez: doğum tarihine geçilir.
+                # Sonuç ses izi olmamasıyla eşleşmemeyi ayırt etmez (bilgi sızdırmaz).
+                return {"verified": False}
+            case ToolName.ENROLL_VOICE, EnrollVoiceArgs():
+                status = self.crm.enroll_voice(customer_id, args.embedding, args.model)
+                state.voice_consent = False  # rıza tek kayıt içindir
+                return {"enrolled": status.enrolled}
             case ToolName.GET_BILL, GetBillArgs():
                 return self.crm.get_bill(customer_id, args.period)
             case ToolName.LIST_PACKAGES, _:
@@ -109,6 +129,14 @@ class ToolExecutor:
                 state.phase = Phase.HANDOFF
                 return {"transferred": True, "reason": args.reason}
         raise AssertionError(f"İşlenmeyen araç: {name}")
+
+
+def _redact(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Ses izi biyometrik veridir: araç günlüğüne yazılmaz."""
+    return {
+        k: f"<ses izi, {len(v)} boyut>" if k == "embedding" and isinstance(v, list) else v
+        for k, v in arguments.items()
+    }
 
 
 def _to_json(value: Any) -> str:

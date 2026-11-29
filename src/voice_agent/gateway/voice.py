@@ -42,9 +42,10 @@ import numpy as np
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from voice_agent.audio.io import AudioClip, float_to_pcm16, pcm16_to_float
+from voice_agent.audio.speaker import MIN_SPEECH_S, SpeakerEmbedder
 from voice_agent.audio.tts import split_sentences
 from voice_agent.audio.vad import SAMPLE_RATE, Endpointer, SpeechEvent, Utterance
-from voice_agent.dialogue.agent import DialogueAgent
+from voice_agent.dialogue.agent import DialogueAgent, VoiceSample
 from voice_agent.dialogue.cancel import CancelToken, TurnCancelled
 from voice_agent.dialogue.models import ConversationState
 from voice_agent.gateway.engine import Engine
@@ -459,7 +460,11 @@ class VoiceSession:
             return  # gürültü ya da boş çıktı: yanıt verme
 
         await self._wait_agent_idle()
-        job = asyncio.ensure_future(asyncio.to_thread(self.agent.handle, user_text, token))
+        voice = None
+        if utterance is not None and self.engine.speaker is not None and self.agent.wants_voice():
+            voice = await asyncio.to_thread(voice_sample, self.engine.speaker, utterance)
+            token.raise_if_cancelled()
+        job = asyncio.ensure_future(asyncio.to_thread(self.agent.handle, user_text, token, voice))
         job.add_done_callback(_consume_exception)
         self._agent_job = job
         reply = await asyncio.shield(job)
@@ -502,6 +507,17 @@ class VoiceSession:
 
 # Whisper'ın Türkçede sessizlik ve gürültüde sık uydurduğu altyazı kalıpları.
 _HALLUCINATIONS = ("altyazı m.k", "abone olmayı unutmayın", "izlediğiniz için teşekkürler")
+
+
+def voice_sample(embedder: SpeakerEmbedder, utterance: Utterance) -> VoiceSample | None:
+    """Konuşmanın ses izi; sondaki sessizlik atılır. Ham ses bu fonksiyondan dışarı çıkmaz."""
+    if utterance.voiced_s < MIN_SPEECH_S:
+        return None
+    end = int((utterance.speech_end_s - utterance.start_s) * SAMPLE_RATE)
+    embedding = embedder.embed(utterance.samples[:end])
+    return VoiceSample(
+        embedding=[float(x) for x in embedding], model=embedder.name, speech_s=utterance.voiced_s
+    )
 
 
 # Asistanı kesmeden dinlediğini gösteren kısa geri bildirimler.

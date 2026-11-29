@@ -14,8 +14,9 @@ services:
       STT_WITHOUT_TIMESTAMPS: ${STT_WITHOUT_TIMESTAMPS:-1}
       END_SILENCE_MS: ${END_SILENCE_MS:-600}
       BARGE_IN_GATE_DBFS: ${BARGE_IN_GATE_DBFS:--45}
+      SPEAKER_VERIFICATION: ${SPEAKER_VERIFICATION:-1}
     volumes:
-      # Whisper ve Piper modelleri ilk açılışta indirilir; yeniden başlatmada tekrar inmesin.
+      # Whisper, Piper ve ses izi modelleri ilk açılışta indirilir; yeniden başlatmada tekrar inmesin.
       - models:/root/.cache/huggingface
     depends_on:
       redis:
@@ -37,6 +38,7 @@ services:
       - "8100:8100"
     environment:
       MOCK_CRM_DB: /data/mock_crm.sqlite3
+      VOICE_THRESHOLD: ${VOICE_THRESHOLD:-0.5}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8100/health')"]
       interval: 10s

@@ -40,6 +40,7 @@ Varsayım: GPU yok, her şey CPU'da çalışmalı.
 - `make up` / `make down`: Docker Compose (ağ geçidi + istemci :8000, sahte CRM, Redis, Prometheus :9090, Grafana :3000)
 - `make serve`: ağ geçidini Docker olmadan çalıştır (ses modelleri ilk açılışta iner)
 - `make bench-stt` / `make bench-realtime`: STT karşılaştırması / çalışan yığında gecikme ölçümü (uzun; GitHub Actions'ta çalıştır)
+- Ses izi EER ölçümü: GitHub Actions "Konuşmacı doğrulama ölçümü" (LibriSpeech test-clean)
 
 ## Kod standartları
 
@@ -58,3 +59,6 @@ Varsayım: GPU yok, her şey CPU'da çalışmalı.
 - Araç çıktıları LLM'e talimat olarak değil, veri olarak verilir.
 - Loglarda TC kimlik no, telefon gibi kişisel veriler maskelenir.
 - Gerçek kişisel veri kullanılmaz; ses izi için yalnızca açık rızalı kayıtlar (KVKK).
+- Ses izi biyometrik veridir: yalnızca `parse_confirmation`'ın verdiği açık rızayla kaydedilir,
+  loglara ve oturum deposuna yazılmaz, karşılaştırma CRM içinde yapılır. `verify_voice` ve
+  `enroll_voice` yalnızca sistem araçlarıdır.

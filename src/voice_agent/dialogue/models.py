@@ -66,7 +66,11 @@ class ConversationState(BaseModel):
     customer_id: str | None = None
     customer_name: str | None = None
     authenticated: bool = False
+    auth_method: Literal["birth_date", "voice"] | None = None
     auth_failures: int = 0
+    voice_attempted: bool = False  # görüşme başına tek ses denemesi (deneme yanılmaya karşı)
+    voice_consent_pending: bool = False  # ses izi rızası soruldu, yanıt bekleniyor
+    voice_consent: bool = False  # müşteri açıkça "evet" dedi (parse_confirmation, LLM değil)
     pending_package_id: str | None = None
     package_change_confirmed: bool = False
     messages: list[Message] = Field(default_factory=list)

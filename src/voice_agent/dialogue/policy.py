@@ -25,11 +25,13 @@ ALLOWED_TOOLS: dict[Phase, frozenset[ToolName]] = {
 
 # Kimlik doğrulanmadan çağrılabilen araçlar.
 NO_AUTH_TOOLS: frozenset[ToolName] = frozenset(
-    {ToolName.VERIFY_IDENTITY, ToolName.TRANSFER_TO_AGENT}
+    {ToolName.VERIFY_IDENTITY, ToolName.VERIFY_VOICE, ToolName.TRANSFER_TO_AGENT}
 )
 
 # LLM'in hiçbir durumda çağıramadığı, yalnızca kodun tetiklediği araçlar.
-SYSTEM_ONLY_TOOLS: frozenset[ToolName] = frozenset({ToolName.CHANGE_PACKAGE})
+SYSTEM_ONLY_TOOLS: frozenset[ToolName] = frozenset(
+    {ToolName.CHANGE_PACKAGE, ToolName.VERIFY_VOICE, ToolName.ENROLL_VOICE}
+)
 
 
 class ToolNotAllowedError(Exception):
@@ -57,3 +59,12 @@ def check_tool_allowed(
             raise ToolNotAllowedError("Müşteri paket değişikliğini açıkça onaylamadı")
         if call.arguments.get("package_id") != state.pending_package_id:
             raise ToolNotAllowedError("Onaylanan paket ile istenen paket farklı")
+
+    if name == ToolName.VERIFY_VOICE:
+        if state.phase != Phase.AUTHENTICATION or state.authenticated:
+            raise ToolNotAllowedError("Ses doğrulaması yalnızca kimlik doğrulama aşamasında")
+        if state.voice_attempted:
+            raise ToolNotAllowedError("Bu görüşmede ses doğrulaması zaten denendi")
+
+    if name == ToolName.ENROLL_VOICE and not state.voice_consent:
+        raise ToolNotAllowedError("Müşteri ses izinin kaydına açıkça rıza vermedi")
