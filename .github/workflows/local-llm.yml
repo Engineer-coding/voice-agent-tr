@@ -1,0 +1,73 @@
+name: Yerel LLM ölçümü
+
+# Ollama ile yerel açık kaynak modellerde 30 senaryo + 25 saldırı (iki kip) ve çağrı gecikmesi
+# (ADR 0010). GitHub'ın standart makinesi: 4 vCPU, 16 GB RAM, GPU yok.
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "İlk N senaryo ve saldırı (boş: hepsi)"
+        required: false
+  push:
+    branches-ignore: [main]
+    paths:
+      - ".github/workflows/local-llm.yml"
+      - "src/voice_agent/dialogue/ollama.py"
+
+permissions:
+  contents: read
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - model: qwen3:30b-a3b-instruct-2507-q4_K_M
+            think: ""
+          - model: qwen3:8b
+            think: "0"
+          - model: gemma3:12b
+            think: ""
+    env:
+      LLM_BACKEND: ollama
+      OLLAMA_MODEL: ${{ matrix.model }}
+      OLLAMA_THINK: ${{ matrix.think }}
+      LIMIT: ${{ inputs.limit || '3' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Disk aç (model dosyaları büyük)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / && free -h && nproc
+      - name: Ollama kur
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          for i in $(seq 1 30); do curl -sf http://localhost:11434/api/version && break; sleep 2; done
+      - name: Modeli indir
+        run: ollama pull "$OLLAMA_MODEL" && ollama list
+      - uses: astral-sh/setup-uv@v4
+      - run: uv python install 3.12
+      - run: uv sync --frozen
+      - name: Isınma (model belleğe yüklenir)
+        run: |
+          start=$(date +%s)
+          curl -s http://localhost:11434/api/generate -d "{\"model\": \"$OLLAMA_MODEL\", \"prompt\": \"Merhaba\", \"stream\": false, \"options\": {\"num_predict\": 1}}" | head -c 300; echo
+          echo "Yükleme: $(( $(date +%s) - start )) sn"; free -h
+      - name: Değerlendirme
+        run: |
+          [ -z "$OLLAMA_THINK" ] && unset OLLAMA_THINK
+          args=(--min-success 0 --out eval/reports)
+          [ -n "$LIMIT" ] && [ "$LIMIT" != "0" ] && args+=(--limit "$LIMIT")
+          uv run python -m voice_agent.evaluation "${args[@]}"
+      - name: Rapor
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-llm-${{ strategy.job-index }}
+          path: eval/reports/
+      - name: Ollama günlüğü
+        if: failure()
+        run: journalctl -u ollama --no-pager | tail -50
