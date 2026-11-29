@@ -52,7 +52,7 @@ from voice_agent.gateway.engine import Engine
 from voice_agent.gateway.sessions import SessionStore
 from voice_agent.security.ratelimit import Limits
 from voice_agent.telemetry.metrics import TurnTimings, VoiceMetrics
-from voice_agent.telemetry.tracing import span
+from voice_agent.telemetry.tracing import root_span, span
 
 log = logging.getLogger(__name__)
 
@@ -448,7 +448,7 @@ class VoiceSession:
             "source": "text" if utterance is None else "voice",
         }
         try:
-            with span("voice.turn", **attributes):
+            with root_span("voice.turn", **attributes):
                 await self._turn_body(utterance, text, start, token, transcript)
         except (asyncio.CancelledError, TurnCancelled):
             raise asyncio.CancelledError from None

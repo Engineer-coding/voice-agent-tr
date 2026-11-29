@@ -24,11 +24,12 @@ import base64
 import logging
 import os
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from typing import Any
 
 from opentelemetry import trace
-from opentelemetry.trace import Span, Status, StatusCode
+from opentelemetry.context import Context
+from opentelemetry.trace import Link, Span, Status, StatusCode
 
 from voice_agent.security.masking import mask_text
 
@@ -82,11 +83,33 @@ def set_text(span: Span, key: str, text: str, names: tuple[str | None, ...] = ()
         span.set_attribute(key, mask_text(text, names))
 
 
-@contextmanager
-def span(name: str, **attributes: Any) -> Iterator[Span]:
+def span(name: str, **attributes: Any) -> AbstractContextManager[Span]:
     """Hata olursa span'e işlenir; iptal (`TurnCancelled`, `CancelledError`) hata sayılmaz."""
+    return _span(name, attributes, root=False)
+
+
+def root_span(name: str, **attributes: Any) -> AbstractContextManager[Span]:
+    """`span` gibi, ama yeni bir iz başlatır (bkz. `_span`)."""
+    return _span(name, attributes, root=True)
+
+
+@contextmanager
+def _span(name: str, attributes: dict[str, Any], root: bool) -> Iterator[Span]:
+    """`root=True` yeni bir iz başlatır ve o anki span'e (ör. FastAPI'nin WebSocket bağlantı
+    span'i) bağlantı verir. Böylece her tur ayrı bir izdir; bağlantı dakikalarca sürse de turlar
+    Jaeger'da tek bir dev izin içinde kaybolmaz.
+    """
+    links: list[Link] = []
+    context: Context | None = None
+    if root:
+        parent = trace.get_current_span().get_span_context()
+        if parent.is_valid:
+            links.append(Link(parent))
+        context = Context()
     with tracer.start_as_current_span(
         name,
+        context=context,
+        links=links,
         attributes={k: v for k, v in attributes.items() if v is not None},
         record_exception=False,
         set_status_on_exception=False,

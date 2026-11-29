@@ -122,3 +122,24 @@ def test_filter_masks_args_and_exceptions(log_output: io.StringIO) -> None:
     assert "05321234567" not in output and "1990-05-14" not in output
     assert "10000000146" not in output and TC_NO in output
     assert "RuntimeError" in output  # istisna türü ve yığın korunur
+
+
+def test_filter_keeps_args_for_uvicorn_access_formatter() -> None:
+    """Uvicorn erişim formatlayıcısı `record.args`ı açar; filtre onu None yapmamalı."""
+    from uvicorn.logging import AccessFormatter
+
+    from voice_agent.security.masking import PIIFilter
+
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("10.0.0.1:5000", "GET", "/bill?phone=05321234567", "1.1", 200),
+        None,
+    )
+    assert PIIFilter().filter(record)
+    line = AccessFormatter("%(client_addr)s %(request_line)s %(status_code)s").format(record)
+    assert "05321234567" not in line
+    assert "GET /bill?phone=<telefon> HTTP/1.1" in line and "200" in line

@@ -1,0 +1,60 @@
+name: Demo videosu
+
+# Çalışan yığından 2 dakikalık demo videosunu kaydeder ve docs/media'ya işler (Aşama 9).
+on:
+  workflow_dispatch:
+  push:
+    branches-ignore: [main]
+    paths:
+      - "src/voice_agent/evaluation/demo_video.py"
+      - ".github/workflows/demo-video.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Yığını başlat
+        run: docker compose up --build --detach --wait --wait-timeout 600
+      - name: Ekran, ses ve kodlayıcı
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb pulseaudio ffmpeg fonts-noto-core > /dev/null
+      - uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: uv sync --frozen --extra audio
+      - name: Playwright Chromium
+        run: uv run --with playwright==1.49.1 python -m playwright install --with-deps chromium
+      - name: Kayıt
+        run: |
+          Xvfb :99 -screen 0 1280x800x24 &
+          export DISPLAY=:99
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=demo
+          pactl set-default-sink demo
+          sleep 2
+          uv run --with playwright==1.49.1 python -m voice_agent.evaluation.demo_video \
+            --out docs/media/demo.mp4
+          ffmpeg -y -loglevel error -ss 40 -i docs/media/demo.mp4 -frames:v 1 docs/media/demo.png
+          ffprobe -v error -show_entries format=duration,size -of default=nw=1 docs/media/demo.mp4
+      - name: Sakla
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-video
+          path: docs/media/
+      - name: Dala işle
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/media/demo.mp4 docs/media/demo.png
+          git commit -m "Demo videosunu güncelle (Demo videosu iş akışı)"
+          git push
+      - name: Günlükler
+        if: failure()
+        run: docker compose logs --tail 200
