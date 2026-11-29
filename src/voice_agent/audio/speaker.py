@@ -1,6 +1,6 @@
 """Konuşmacı doğrulama: ses izi (gömme) çıkarma ve karşılaştırma.
 
-Model: WeSpeaker ResNet34 (VoxCeleb ile eğitilmiş, ONNX, ~26 MB), CPU'da onnxruntime ile çalışır.
+Model: WeSpeaker ResNet34 (VoxCeleb ile eğitilmiş, ONNX), CPU'da onnxruntime ile çalışır.
 Girdi: 80 boyutlu Kaldi fbank. torchaudio bağımlılığı olmasın diye özellik çıkarımı numpy ile
 yazıldı (`kaldi_fbank`); WeSpeaker eğitimindeki ayarlarla aynıdır.
 

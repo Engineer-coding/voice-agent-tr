@@ -2,7 +2,7 @@
 
 Telekom müşteri hizmetleri için Türkçe, gerçek zamanlı, araya girilebilen ve araç kullanan sesli asistan.
 
-> Durum: Aşama 5 (araya girme ve sıra alma). Ayrıntılı plan ve kurallar için [CLAUDE.md](CLAUDE.md).
+> Durum: Aşama 6 (sesle kimlik doğrulama). Ayrıntılı plan ve kurallar için [CLAUDE.md](CLAUDE.md).
 
 ## Hızlı başlangıç
 
@@ -88,6 +88,15 @@ Yankı giderici sonrası kalan yankı uyarlanır bir kapıyla elenir; hoparlörl
 Ayarlar (ortam değişkeni): `END_SILENCE_MS` (konuşma sonu sessizliği, 600),
 `BARGE_IN_GATE_DBFS` (asistan konuşurken en düşük konuşma seviyesi, -45),
 `STT_WITHOUT_TIMESTAMPS` (1).
+
+### Sesle kimlik doğrulama
+
+Kimliği doğum tarihiyle doğrulanan müşteriye ses izinin kaydı için açık rıza sorulur. Rıza
+veren müşteri sonraki aramada yalnızca numarasını söyler; sesi tanınmazsa doğum tarihi istenir.
+Ham ses saklanmaz, yalnızca ses izi (256 sayılık vektör) CRM'de tutulur ve oradan çıkmaz.
+Ölçüm: kısa cümlede EER %1,25, seçilen eşikte yanlış kabul %0,02 ve yanlış ret %1,7
+(LibriSpeech, [ölçümler](docs/benchmarks.md), [ADR 0007](docs/adr/0007-konusmaci-dogrulama.md)).
+`SPEAKER_VERIFICATION=0` ile kapatılır; eşik `VOICE_THRESHOLD` (sahte CRM).
 
 ## Ses hattı
 

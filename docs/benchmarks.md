@@ -5,7 +5,41 @@ Bu dosya ölçüm iş akışlarının çıktılarından derlenir:
 ve `.github/workflows/benchmark.yml` (STT modelleri, yerelde `make bench-stt`).
 
 Kararlar için bkz. [ADR 0004](adr/0004-stt-modeli-secimi.md), [ADR 0005](adr/0005-gercek-zamanli-akis.md)
-ve [ADR 0006](adr/0006-araya-girme-ve-sira-alma.md).
+[ADR 0006](adr/0006-araya-girme-ve-sira-alma.md) ve [ADR 0007](adr/0007-konusmaci-dogrulama.md).
+Ses izi ölçümü: `.github/workflows/speaker-benchmark.yml` (yerelde
+`uv run python -m voice_agent.evaluation.speaker_bench`).
+
+## Aşama 6: konuşmacı doğrulama (2026-11-29)
+
+Model WeSpeaker ResNet34-LM (ONNX, CPU). Veri LibriSpeech test-clean: 40 konuşmacı, konuşmacı
+başına 4 sn'den uzun 8 kayıt. Ses izi ya ilk iki kaydın birleşimi ya da ilk kaydın ilk 5 sn'si
+(görüşmedeki kimlik cümlesi kadar); kalan 6 kayıt test edilir, tamamı ya da ilk 3 sn'si. Her test
+sesi 40 ses iziyle karşılaştırılır: 240 hedef, 9360 sahtekâr denemesi. Skor kosinüs benzerliği.
+Koşu: [46265898471](https://github.com/Engineer-coding/voice-agent-tr/actions/runs/46265898471)
+(Intel Xeon 6975P-C, 4 vCPU).
+
+| Ses izi / test sesi | EER | EER eşiği | Eşik (FAR %1) | FRR (FAR %1) | Eşik (FAR %0,1) | FRR (FAR %0,1) | FAR (0,50) | FRR (0,50) | Gömme p50 (ms) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2 kayıt / kaydın tamamı | %0,00 | 0,535 | 0,382 | %0,00 | 0,492 | %0,00 | %0,05 | %0,00 | 129 |
+| 2 kayıt / 3 sn | %0,79 | 0,386 | 0,365 | %0,42 | 0,475 | %1,67 | %0,03 | %1,67 | 61 |
+| 5 sn / kaydın tamamı | %0,02 | 0,503 | 0,372 | %0,00 | 0,462 | %0,00 | %0,03 | %0,00 | 131 |
+| **5 sn / 3 sn** | **%1,25** | 0,347 | 0,358 | %1,25 | 0,466 | %1,67 | **%0,02** | **%1,67** | 57 |
+
+### Okuma notları
+
+- Görüşmeye en yakın koşul son satır: ses izi kimlik cümlesinden (~5 sn), doğrulama numaranın
+  söylendiği kısa cümleden (~3 sn). EER %1,25.
+- **Seçilen eşik 0,50** (ADR 0007): bu koşulda 9360 sahtekâr denemesinden 2'si kabul edildi
+  (FAR %0,02), 240 gerçek müşteri denemesinden 4'ü reddedildi (FRR %1,7). Reddedilen müşteri
+  doğum tarihiyle devam eder.
+- Test sesi kısaldıkça hata artıyor (tam kayıt ~%0 → 3 sn %0,8-1,25); ses izinin uzunluğu daha
+  az etkili. Kısa cümleyle doğrulama bu yüzden en zayıf halka.
+- fbank uygulamamız torchaudio'nun Kaldi uygulamasından en fazla 1,7e-4 farklı.
+- **Sınırlamalar:** İngilizce, temiz, okunmuş konuşma; Türkçe ve mikrofon/gürültü koşulunda FRR
+  daha yüksek olacaktır. 240 hedef denemesiyle %0,1 düzeyindeki oranlar birkaç denemeye dayanır.
+  Kayıttan çalma ve ses klonlamaya karşı koruma yoktur (ADR 0007).
+- Tüm yığın ses izi modeliyle sorunsuz açıldı; gerçek zamanlı ölçümde araya girme sonuçları
+  Aşama 5 ile aynı ([46265898462](https://github.com/Engineer-coding/voice-agent-tr/actions/runs/46265898462)).
 
 ## Aşama 5: araya girme ve sıra alma (2026-11-28)
 
