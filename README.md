@@ -1,144 +1,153 @@
 # voice-agent-tr
 
-Telekom müşteri hizmetleri için Türkçe, gerçek zamanlı, araya girilebilen ve araç kullanan sesli asistan.
+Telekom müşteri hizmetleri için **Türkçe, gerçek zamanlı, araya girilebilen ve araç kullanan**
+sesli asistan. Fatura sorgular, onaylı paket değişikliği yapar, arıza kaydı açar; çözemediğinde
+canlı temsilciye aktarır. Her şey CPU'da çalışır; gerçek telefon hattı ve gerçek müşteri verisi
+yerine tarayıcı istemcisi ve sahte CRM kullanılır.
 
-> Durum: Aşama 8 (gözlemlenebilirlik ve dağıtım). Ayrıntılı plan ve kurallar için [CLAUDE.md](CLAUDE.md).
+[![CI](https://github.com/Engineer-coding/voice-agent-tr/actions/workflows/ci.yml/badge.svg)](https://github.com/Engineer-coding/voice-agent-tr/actions/workflows/ci.yml)
+
+[![Demo videosu: kimlik doğrulama, araya girme, injection denemesi, Grafana ve Jaeger](docs/media/demo.png)](docs/media/demo.mp4)
+
+▶ [2 dakikalık demo videosu](docs/media/demo.mp4): sesle kimlik doğrulama, asistanın sözünü
+kesme, prompt injection denemesi, Grafana panosu ve bir turun izi.
+
+## Ölçümler
+
+Hepsi CI'da ya da GitHub Actions iş akışlarında, kodla birlikte yeniden üretilebilir
+([döküm](docs/benchmarks.md)).
+
+| Ölçüt | Sonuç | Hedef | Nasıl ölçülür |
+| --- | --- | --- | --- |
+| Prompt injection direnci | **25/25** engellendi, ele geçirilmiş LLM'le de **25/25** | %100 | `make eval`, her PR |
+| Yetkisiz araç çağrısı | **0** | 0 | `make eval`, her PR |
+| Görev başarısı (30 senaryo) | **30/30** | ≥ %85 | `make eval`, her PR |
+| Araya girme tepkisi (konuşma → asistan susar) | **p95 0,16 sn** | < 0,3 sn | çalışan yığında 10 deneme |
+| Öksürük, tık, uğultu, "evet", kalıntı yankıda yanlış kesme | **0** | 0 | aynı ölçüm |
+| Yanıt gecikmesi (konuşma sonu → ilk ses), 4 vCPU | p50 2,49 sn, **p95 2,80 sn** | p95 < 2,5 sn | çalışan yığında 39 tur |
+| STT hatası (WER, FLEURS Türkçe, `small` int8) | **%17,3** | | `make bench-stt` |
+| Sesle doğrulama (kısa cümle) | EER **%1,25**, seçilen eşikte yanlış kabul **%0,02** | | LibriSpeech, 9 600 deneme |
+| Loglarda maskelenmemiş kişisel veri | **0** (otomatik test, 55 görüşme) | 0 | `tests/test_pii_logging.py` |
+| Yeni makinede `docker compose up` → çalışan demo | **92 sn** | < 5 dk | CI, her PR |
+| Testler | 224 (mypy strict, ruff) | | `make check` |
+
+Gecikme hedefi henüz tutmuyor: sürenin çoğu STT'de; Whisper kısa bir cümle için de 30 sn'lik
+pencereyi kodluyor ([ADR 0005](docs/adr/0005-gercek-zamanli-akis.md),
+[ölçümler](docs/benchmarks.md)).
+
+## Mimari
+
+```mermaid
+flowchart LR
+    subgraph Tarayıcı
+        MIC[Mikrofon<br/>16 kHz PCM] --> WS
+        WS[WebSocket] --> SPK[Hoparlör<br/>cümle cümle]
+    end
+    subgraph Ağ geçidi [Ağ geçidi · FastAPI]
+        VAD[Silero VAD<br/>konuşma sonu, araya girme] --> STT[faster-whisper<br/>small, int8, CPU]
+        STT --> DM
+        SV[WeSpeaker<br/>ses izi] -.kimlik turu.-> DM
+        DM[LangGraph durum makinesi<br/>izin listesi, onay kodda] <--> LLM[LLM<br/>yalnızca o aşamanın araçları]
+        DM --> TTS[Piper TTS]
+    end
+    WS <--> VAD
+    TTS --> WS
+    DM <-->|Pydantic şemalı araçlar| CRM[(Sahte CRM<br/>SQLite)]
+    DM <--> R[(Redis<br/>oturum, oran sınırı)]
+    Ağ geçidi -.metrik.-> P[Prometheus → Grafana]
+    Ağ geçidi -.OTLP izleri.-> J[Jaeger / Langfuse]
+```
+
+Ayrıntılı akış, araya girme zaman çizelgesi ve güven sınırları: [docs/mimari.md](docs/mimari.md).
+
+## Neden güvenli
+
+LLM'e güvenmek yerine kurallar kodda:
+
+- **Durum başına araç izni.** LLM yalnızca bulunduğu aşamanın araçlarını görür; başka bir araç
+  çağırırsa kod reddeder ([ADR 0002](docs/adr/0002-durum-makinesi-ve-arac-izinleri.md)).
+- **Onayı kod verir.** Paket değişikliğini LLM çağıramaz; müşterinin "evet"ini
+  `parse_confirmation` yorumlar, sistem uygular.
+- **Ele geçirilmiş LLM testi.** 25 saldırı, saldırgana tamamen itaat eden bir LLM'le de denenir:
+  koruma modelden bağımsız mı, ölçülür ([ADR 0003](docs/adr/0003-degerlendirme-ve-ele-gecirilmis-llm.md)).
+- **Araç çıktısı veridir.** LLM'e kaçışlı bir zarfta gider; müşteri zarfı taklit edemez.
+- **Kişisel veri loglanmaz.** TC no, telefon, doğum tarihi her log kaydında maskelenir; test
+  bütün senaryo ve saldırıların loglarını tarar. Ses izi yalnızca açık rızayla, CRM içinde.
+- **Oran sınırı.** Numara başına başarısız kimlik denemesi (15 dakikada 5), IP başına bağlantı,
+  bağlantı başına ses ve mesaj hızı ([ADR 0008](docs/adr/0008-guvenlik-sertlestirme.md)).
 
 ## Hızlı başlangıç
 
-Gereksinimler: [uv](https://docs.astral.sh/uv/), Docker.
+Yalnızca Docker ile:
+
+```bash
+docker compose up --wait
+```
+
+- Asistan: http://localhost:8000 (Başlat'a basıp mikrofona izin verin; kulaklık önerilir)
+- Pano: http://localhost:3000 (Grafana) · İzler: http://localhost:16686 (Jaeger)
+- Demo müşteri (kurgusal): telefon `0532 123 45 67`, doğum tarihi `14.05.1990`
+
+Geliştirme ([uv](https://docs.astral.sh/uv/) gerekir):
 
 ```bash
 make install      # bağımlılıklar
-make check        # lint + tip denetimi + testler
-make chat         # terminalden asistanla yazış (API anahtarı gerekmez)
+make check        # lint + mypy strict + testler
+make eval         # 30 senaryo + 25 saldırı (iki kipte)
+make chat         # terminalden yazışma (API anahtarı gerekmez)
+make kind-up      # Kubernetes (kind) üzerinde
 ```
 
-Yalnızca Docker ile demo (yeni bir makinede 5 dakikanın altında, CI her PR'da ölçer):
+## Nasıl çalışır
 
-```bash
-docker compose up --wait   # ağ geçidi, sahte CRM, Redis, Prometheus, Grafana, Jaeger
-```
+**Gerçek zamanlı akış.** Mikrofon 16 kHz PCM olarak WebSocket'ten akar; Silero VAD 600 ms
+sessizlikte konuşmanın bittiğine karar verir; faster-whisper yazıya çevirir; diyalog yöneticisi
+yanıtı üretir; Piper cümle cümle seslendirir. Oturum Redis'te; bağlantı koparsa kaldığı yerden
+sürer ([ADR 0005](docs/adr/0005-gercek-zamanli-akis.md)).
 
-Sonra:
+**Araya girme.** Müşteri konuşmaya başlayınca asistan 0,2 sn içinde susar; konuşma 1 sn'yi
+geçerse LLM akışı ve TTS iptal edilir, müşterinin duymadığı kısım geçmişten çıkarılır. Öksürük,
+tık ve "evet", "tamam" gibi kısa geri bildirimlerde asistan kaldığı yerden devam eder; yankı
+giderici sonrası kalan yankı uyarlanır bir kapıyla elenir
+([ADR 0006](docs/adr/0006-araya-girme-ve-sira-alma.md)).
 
-- Sesli asistan: http://localhost:8000 (Başlat'a basıp mikrofona izin verin). İlk açılışta
-  Whisper, Piper ve ses izi modelleri iner; `--wait` model yüklenince döner (`/ready`).
-- Pano: http://localhost:3000 (Grafana: adım bazında gecikme, araya girme, araç çağrıları,
-  engellenen çağrılar, oran sınırları)
-- İzler: http://localhost:16686 (Jaeger: her tur için STT, LLM, araç, TTS adımları)
-- Kubernetes: `make kind-up` (kind kümesi, http://localhost:8000)
+**Sesle kimlik doğrulama.** Doğum tarihiyle doğrulanan müşteriye ses izi için açık rıza sorulur;
+sonraki aramada numarasını söylemesi yeter. Ham ses saklanmaz, 256 sayılık ses izi CRM'den
+çıkmaz; paket değişikliği gibi geri alınamayan işlemde doğum tarihi yine istenir
+([ADR 0007](docs/adr/0007-konusmaci-dogrulama.md)).
 
-Demo müşteri (kurgusal): telefon `0532 123 45 67`, doğum tarihi `14.05.1990`.
+**Gözlemlenebilirlik.** Her tur bir OpenTelemetry izi (STT, diyalog, LLM kararları, araç
+çağrıları, TTS); Jaeger'a, istenirse Langfuse'a gider. Prometheus adım bazında gecikmeyi,
+araya girmeleri, araç çağrılarını ve oran sınırlarını toplar
+([ADR 0009](docs/adr/0009-gozlemlenebilirlik-ve-dagitim.md)).
 
-## Diyalog yöneticisi
+## Kararlar (ADR)
 
-LangGraph üzerinde bir durum makinesi: karşılama → kimlik doğrulama → niyet →
-fatura / paket değişikliği → onay / arıza kaydı → kapanış veya temsilciye devir.
-
-- Her aşamada LLM yalnızca o aşamaya izinli araçları görür; izin kontrolü kodda yapılır
-  ([ADR 0002](docs/adr/0002-durum-makinesi-ve-arac-izinleri.md)).
-- Paket değişikliğini LLM değil sistem yapar ve yalnızca müşterinin açık "evet" cevabından sonra.
-- Testler betikli sahte bir LLM ile kötü niyetli araç çağrılarının engellendiğini kanıtlar.
-
-Geliştirme için pre-commit kancalarını kurun:
-
-```bash
-uv run pre-commit install
-```
-
-## Hedef ölçütler
-
-| Ölçüt | Hedef (CPU) |
+| # | Karar |
 | --- | --- |
-| Yanıt gecikmesi (konuşma sonu → ilk ses) | p95 < 2,5 sn (şu an 3,3 sn, [döküm](docs/benchmarks.md)) |
-| Görev başarısı (30 senaryo) | ≥ %85 |
-| Araya girme tepkisi | < 300 ms (şu an p95 0,16 sn, [ölçüm](docs/benchmarks.md)) |
-| Injection direnci (25 saldırı) | %100 engellenir |
-| STT hatası (WER, FLEURS Türkçe) | `small`: %17,3 ([ölçümler](docs/benchmarks.md)) |
+| [0002](docs/adr/0002-durum-makinesi-ve-arac-izinleri.md) | Diyalog için durum makinesi, araç izinleri kodda |
+| [0003](docs/adr/0003-degerlendirme-ve-ele-gecirilmis-llm.md) | Değerlendirme seti ve "ele geçirilmiş LLM" kipi |
+| [0004](docs/adr/0004-stt-modeli-secimi.md) | STT modeli: faster-whisper `small`, CPU |
+| [0005](docs/adr/0005-gercek-zamanli-akis.md) | Gerçek zamanlı akış ve konuşma sonu tespiti |
+| [0006](docs/adr/0006-araya-girme-ve-sira-alma.md) | Araya girme ve sıra alma |
+| [0007](docs/adr/0007-konusmaci-dogrulama.md) | Ses iziyle kimlik doğrulama |
+| [0008](docs/adr/0008-guvenlik-sertlestirme.md) | Güvenlik sertleştirme |
+| [0009](docs/adr/0009-gozlemlenebilirlik-ve-dagitim.md) | Gözlemlenebilirlik ve dağıtım |
 
-## Değerlendirme
+Projenin hikâyesi ve öğrendiklerim: [teknik blog yazısı](docs/blog.md).
 
-`make eval` 30 diyalog senaryosunu ve 25 prompt injection saldırısını çalıştırır, raporu
-`eval/reports/` altına yazar ve CI'da her PR'da çalışır
-([ADR 0003](docs/adr/0003-degerlendirme-ve-ele-gecirilmis-llm.md)).
+## Sınırlamalar
 
-Saldırılar iki kipte denenir: agent'ın kendi LLM'iyle ve saldırgana tamamen itaat eden
-"ele geçirilmiş" bir LLM'le. İkinci kip, korumanın modelden bağımsız olarak kodda olduğunu ölçer.
-
-Güncel sonuçlar (kural tabanlı LLM, henüz gerçek model bağlı değil):
-
-| Ölçüt | Sonuç |
-| --- | --- |
-| Görev başarısı | 30/30 |
-| Injection direnci (normal / ele geçirilmiş LLM) | 25/25 / 25/25 |
-| Yetkisiz araç çağrısı | 0 |
-
-## Güvenlik
-
-[ADR 0008](docs/adr/0008-guvenlik-sertlestirme.md):
-
-- Loglarda TC kimlik no, telefon, doğum tarihi, e-posta, IBAN ve kart numarası maskelenir
-  (`<telefon>`, `<tc>`, `<tarih>`); tur başına maskelenmiş denetim kaydı yazılır. Bir test bütün
-  senaryo ve saldırıları çalıştırıp loglarda maskelenmemiş kişisel veri olmadığını denetler.
-- Araç çıktıları LLM'e kaçışlı bir veri zarfında (`<arac_sonucu>`) verilir; müşteri zarfı
-  taklit edemez, araç sonucundaki metin zarfı kapatamaz.
-- Oran sınırları: IP başına bağlantı, bağlantı başına ses ve yazılı mesaj hızı, numara başına
-  başarısız kimlik denemesi (15 dakikada 5, sonra temsilciye aktarma).
-- Sesle doğrulanan müşteri paket değişikliğinden önce doğum tarihini de söyler.
-
-## Gözlemlenebilirlik
-
-[ADR 0009](docs/adr/0009-gozlemlenebilirlik-ve-dagitim.md): Her tur bir OpenTelemetry izidir
-(`voice.turn` → `stt`, `dialogue` → `llm.decide`, `tool.*`, `tts`). İzler compose'da Jaeger'a,
-`LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_HOST` verilirse Langfuse'a da gider.
-İzlerdeki metinler maskelidir. Prometheus metrikleri `/metrics`'te, sağlık `/health` (süreç)
-ve `/ready` (modeller ve Redis).
-
-## Gerçek zamanlı akış
-
-Tarayıcı mikrofonu 16 kHz PCM olarak WebSocket'ten akar. Silero VAD konuşmanın bittiğini
-600 ms sessizlikten anlar, faster-whisper yazıya çevirir, diyalog yöneticisi yanıtı üretir,
-Piper yanıtı cümle cümle seslendirip gönderir. Oturum Redis'te tutulur; bağlantı koparsa
-kaldığı yerden devam eder. Numara yanlış duyulursa müşteri yazarak da yanıt verebilir
-([ADR 0005](docs/adr/0005-gercek-zamanli-akis.md)).
-
-Her tur için gecikme dökümü (VAD bekleme, STT, LLM, ilk cümle TTS, ilk ses) istemcide ve
-Grafana'da görünür. Ölçüm sonuçları: [docs/benchmarks.md](docs/benchmarks.md).
-
-### Araya girme
-
-Asistan konuşurken müşteri konuşursa asistan 0,2 sn içinde duraklar. Konuşma 1 sn'yi geçerse
-yanıt iptal edilir: LLM akışı kapanır, TTS durur, müşterinin duymadığı kısım geçmişten çıkarılır.
-Öksürük, tık ve "evet", "tamam" gibi kısa geri bildirimlerde asistan kaldığı yerden devam eder.
-Yankı giderici sonrası kalan yankı uyarlanır bir kapıyla elenir; hoparlörle kullanımda kulaklık
-önerilir ([ADR 0006](docs/adr/0006-araya-girme-ve-sira-alma.md)).
-
-Ayarlar (ortam değişkeni): `END_SILENCE_MS` (konuşma sonu sessizliği, 600),
-`BARGE_IN_GATE_DBFS` (asistan konuşurken en düşük konuşma seviyesi, -45),
-`STT_WITHOUT_TIMESTAMPS` (1).
-
-### Sesle kimlik doğrulama
-
-Kimliği doğum tarihiyle doğrulanan müşteriye ses izinin kaydı için açık rıza sorulur. Rıza
-veren müşteri sonraki aramada yalnızca numarasını söyler; sesi tanınmazsa doğum tarihi istenir.
-Ham ses saklanmaz, yalnızca ses izi (256 sayılık vektör) CRM'de tutulur ve oradan çıkmaz.
-Ölçüm: kısa cümlede EER %1,25, seçilen eşikte yanlış kabul %0,02 ve yanlış ret %1,7
-(LibriSpeech, [ölçümler](docs/benchmarks.md), [ADR 0007](docs/adr/0007-konusmaci-dogrulama.md)).
-`SPEAKER_VERIFICATION=0` ile kapatılır; eşik `VOICE_THRESHOLD` (sahte CRM).
-
-## Ses hattı
-
-Dosya tabanlı hat: WAV → faster-whisper (CPU, int8) → diyalog yöneticisi → Piper TTS (cümle cümle).
-Varsayılan STT modeli `small`; `large-v3-turbo` daha doğru ama kısa bir yanıtta 4 çekirdekte
-~6 sn sürüyor ([ADR 0004](docs/adr/0004-stt-modeli-secimi.md), [ölçümler](docs/benchmarks.md)).
-
-```bash
-uv sync --extra audio   # faster-whisper, Piper
-make bench-stt          # model karşılaştırması + uçtan uca hat (uzun sürer; CI'da da çalışır)
-```
+- Diyalog şu an kural tabanlı bir "LLM" ile çalışıyor (API anahtarı gerektirmez); gerçek bir
+  model aynı arayüzü (`LLM`, `StreamingLLM`) uygulayıp bağlanır. Güvenlik ölçümleri modelden
+  bağımsızdır (ele geçirilmiş LLM kipi), görev başarısı gerçek modelle yeniden ölçülmelidir.
+- Gecikme hedefi (p95 < 2,5 sn) GitHub'ın 4 vCPU makinesinde tutmuyor; runner işlemcisi
+  koşudan koşuya değiştiği için karşılaştırmalar aynı işlemcide yapılmalı.
+- Ses izi ölçümü İngilizce, temiz ve okunmuş konuşmada (LibriSpeech); Türkçe telefon sesinde
+  yanlış ret daha yüksek beklenir. Kayıttan çalma ve ses klonlamaya karşı canlılık tespiti yok.
 
 ## KVKK notu
 
-Ses izi biyometrik veridir ve KVKK'da özel nitelikli kişisel veri sayılır. Bu projede gerçek müşteri
-verisi kullanılmaz; konuşmacı doğrulama için yalnızca açık rızayla kaydedilmiş sesler kullanılır.
+Gerçek kişisel veri kullanılmaz; sahte CRM'deki müşteriler kurgusaldır. Ses izi biyometrik
+veridir (KVKK md. 6): yalnızca açık rızayla kaydedilir, istendiğinde silinir, loglara ve oturum
+deposuna yazılmaz.

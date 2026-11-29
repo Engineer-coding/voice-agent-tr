@@ -1,7 +1,7 @@
 """2 dakikalık demo videosunu çalışan yığından kaydeder (Aşama 9).
 
 Gerçek tarayıcı istemcisi kullanılır; yalnızca mikrofon yerine Piper ile sentezlenmiş müşteri
-sesi verilir (farklı bir ses: `fahrettin`). Ekran Xvfb'den, ses PulseAudio'dan ffmpeg ile
+sesi verilir (asistandan farklı bir ses). Ekran Xvfb'den, ses PulseAudio'dan ffmpeg ile
 kaydedilir; asistanın sesi de müşterinin sesi de videoda duyulur. Bölümler:
 
 1. Sesle kimlik doğrulama (numara ve doğum tarihi)
@@ -19,6 +19,7 @@ import argparse
 import base64
 import io
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -31,7 +32,15 @@ from typing import Any
 
 import numpy as np
 
-CUSTOMER_VOICE = "tr/tr_TR/fahrettin/medium/tr_TR-fahrettin-medium"
+log = logging.getLogger(__name__)
+
+# Müşteri sesi asistandan (dfki) farklı olmalı. Bulunan ilk aday kullanılır; hiçbiri yoksa
+# asistan sesi daha düşük hızda çalınarak (daha kalın ve yavaş) ayırt edilir.
+CUSTOMER_VOICES = (
+    "tr/tr_TR/fahrettin/medium/tr_TR-fahrettin-medium",
+    "tr/tr_TR/fettah/medium/tr_TR-fettah-medium",
+)
+FALLBACK_RATE_FACTOR = 0.85
 WIDTH, HEIGHT = 1280, 800
 
 LINES = {
@@ -87,13 +96,23 @@ def _wav_b64(samples: np.ndarray, rate: int) -> str:
 
 
 def synthesize() -> dict[str, str]:
-    from voice_agent.audio.tts import PiperTTS, download_piper_voice
+    from voice_agent.audio.tts import PIPER_DEFAULT_VOICE, PiperTTS, download_piper_voice
 
-    tts = PiperTTS(download_piper_voice(CUSTOMER_VOICE))
+    model, factor = None, FALLBACK_RATE_FACTOR
+    for voice in CUSTOMER_VOICES:
+        try:
+            model, factor = download_piper_voice(voice), 1.0
+            break
+        except Exception as exc:  # ses depoda yoksa bir sonraki aday
+            log.warning("Müşteri sesi bulunamadı (%s): %s", voice, type(exc).__name__)
+    if model is None:
+        model = download_piper_voice(PIPER_DEFAULT_VOICE)
+    log.info("Müşteri sesi: %s (hız çarpanı %.2f)", model.stem, factor)
+    tts = PiperTTS(model)
     clips: dict[str, str] = {}
     for key, text in LINES.items():
         clip = tts.synthesize(text)
-        clips[key] = _wav_b64(clip.samples, clip.sample_rate)
+        clips[key] = _wav_b64(clip.samples, round(clip.sample_rate * factor))
     return clips
 
 
@@ -275,6 +294,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("docs/media/demo.mp4"))
     parser.add_argument("--sink", default="demo")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
     from playwright.sync_api import sync_playwright
 

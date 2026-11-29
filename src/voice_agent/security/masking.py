@@ -15,7 +15,7 @@ ve istisna metnini maskeler. Böylece bir geliştiricinin yanlışlıkla loga ya
 import logging
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any, TextIO
 
 PHONE = "<telefon>"
@@ -94,12 +94,7 @@ class PIIFilter(logging.Filter):
     """Her log kaydını maskeler: mesaj, argümanlar, istisna ve yığın metni."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        try:
-            message = record.getMessage()
-        except Exception:  # biçim hatalı kayıt da maskelenmeden çıkmasın
-            message = f"{record.msg} {record.args}"
-        record.msg = mask_text(message)
-        record.args = None
+        self._mask_message(record)
         if record.exc_info:
             text = logging.Formatter().formatException(record.exc_info)
             record.exc_text = mask_text(text)
@@ -109,6 +104,44 @@ class PIIFilter(logging.Filter):
         if record.stack_info:
             record.stack_info = mask_text(record.stack_info)
         return True
+
+    @staticmethod
+    def _mask_message(record: logging.LogRecord) -> None:
+        """Argümanlar tek tek maskelenir ve yapısı korunur.
+
+        Uvicorn'un erişim formatlayıcısı gibi bazı formatlayıcılar `record.args`ı açar; onu
+        None yapmak kaydı biçimlenemez kılar (ve `logging` hata çıktısına ham argümanları
+        yazar). Kişisel veri argümanlar arasında bölünmüşse güvenli yol seçilir: bütün mesaj
+        maskelenip argümanlar atılır.
+        """
+        try:
+            original = record.getMessage()
+        except Exception:  # biçim hatalı kayıt da maskelenmeden çıkmasın
+            record.msg = mask_text(f"{record.msg} {record.args}")
+            record.args = None
+            return
+        args = record.args
+        if isinstance(args, tuple):
+            record.args = tuple(_mask_arg(a) for a in args)
+        elif isinstance(args, Mapping):
+            record.args = {k: _mask_arg(v) for k, v in args.items()}
+        record.msg = mask_text(str(record.msg))
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            rendered = None
+        if rendered is None or rendered != mask_text(rendered):
+            record.msg = mask_text(original)
+            record.args = None
+
+
+def _mask_arg(value: object) -> object:
+    """Sayı ve benzeri değerler kişisel veri içermiyorsa türü korunur (`%d` için)."""
+    if isinstance(value, str):
+        return mask_text(value)
+    text = str(value)
+    masked = mask_text(text)
+    return value if masked == text else masked
 
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
