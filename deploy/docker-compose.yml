@@ -11,6 +11,9 @@ services:
       REDIS_URL: redis://redis:6379/0
       CRM_URL: http://mock-crm:8100
       STT_MODEL: ${STT_MODEL:-small}
+      STT_WITHOUT_TIMESTAMPS: ${STT_WITHOUT_TIMESTAMPS:-1}
+      END_SILENCE_MS: ${END_SILENCE_MS:-600}
+      BARGE_IN_GATE_DBFS: ${BARGE_IN_GATE_DBFS:--45}
     volumes:
       # Whisper ve Piper modelleri ilk açılışta indirilir; yeniden başlatmada tekrar inmesin.
       - models:/root/.cache/huggingface

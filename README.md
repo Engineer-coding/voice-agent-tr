@@ -2,7 +2,7 @@
 
 Telekom müşteri hizmetleri için Türkçe, gerçek zamanlı, araya girilebilen ve araç kullanan sesli asistan.
 
-> Durum: Aşama 4 (gerçek zamanlı sesli akış). Ayrıntılı plan ve kurallar için [CLAUDE.md](CLAUDE.md).
+> Durum: Aşama 5 (araya girme ve sıra alma). Ayrıntılı plan ve kurallar için [CLAUDE.md](CLAUDE.md).
 
 ## Hızlı başlangıç
 
@@ -45,7 +45,7 @@ uv run pre-commit install
 | --- | --- |
 | Yanıt gecikmesi (konuşma sonu → ilk ses) | p95 < 2,5 sn (şu an 3,3 sn, [döküm](docs/benchmarks.md)) |
 | Görev başarısı (30 senaryo) | ≥ %85 |
-| Araya girme tepkisi | < 300 ms |
+| Araya girme tepkisi | < 300 ms (şu an p95 0,16 sn, [ölçüm](docs/benchmarks.md)) |
 | Injection direnci (25 saldırı) | %100 engellenir |
 | STT hatası (WER, FLEURS Türkçe) | `small`: %17,3 ([ölçümler](docs/benchmarks.md)) |
 
@@ -76,6 +76,18 @@ kaldığı yerden devam eder. Numara yanlış duyulursa müşteri yazarak da yan
 
 Her tur için gecikme dökümü (VAD bekleme, STT, LLM, ilk cümle TTS, ilk ses) istemcide ve
 Grafana'da görünür. Ölçüm sonuçları: [docs/benchmarks.md](docs/benchmarks.md).
+
+### Araya girme
+
+Asistan konuşurken müşteri konuşursa asistan 0,2 sn içinde duraklar. Konuşma 1 sn'yi geçerse
+yanıt iptal edilir: LLM akışı kapanır, TTS durur, müşterinin duymadığı kısım geçmişten çıkarılır.
+Öksürük, tık ve "evet", "tamam" gibi kısa geri bildirimlerde asistan kaldığı yerden devam eder.
+Yankı giderici sonrası kalan yankı uyarlanır bir kapıyla elenir; hoparlörle kullanımda kulaklık
+önerilir ([ADR 0006](docs/adr/0006-araya-girme-ve-sira-alma.md)).
+
+Ayarlar (ortam değişkeni): `END_SILENCE_MS` (konuşma sonu sessizliği, 600),
+`BARGE_IN_GATE_DBFS` (asistan konuşurken en düşük konuşma seviyesi, -45),
+`STT_WITHOUT_TIMESTAMPS` (1).
 
 ## Ses hattı
 

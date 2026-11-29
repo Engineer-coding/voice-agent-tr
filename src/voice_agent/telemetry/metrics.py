@@ -42,6 +42,19 @@ class VoiceMetrics:
             "voice_turns", "Tamamlanan sesli turlar", ["source"], registry=self.registry
         )
         self.sessions = Counter("voice_sessions", "Açılan sesli oturumlar", registry=self.registry)
+        self.barge_in_seconds = Histogram(
+            "voice_barge_in_seconds",
+            "Araya girme tepkisi: müşterinin konuşmaya başlaması → asistanı duraklatma",
+            buckets=(0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1.0),
+            registry=self.registry,
+        )
+        self.interruptions = Counter(
+            "voice_interruptions",
+            "Asistan konuşurken algılanan sesler: cancel (araya girme), resume (gürültü, "
+            "kısa geri bildirim), merge (müşteri cümlesine devam etti)",
+            ["outcome"],
+            registry=self.registry,
+        )
 
     def observe(self, timings: TurnTimings, source: str = "voice") -> None:
         for step, value in asdict(timings).items():

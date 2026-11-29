@@ -41,6 +41,7 @@ class FasterWhisperSTT:
         cpu_threads: int = 0,
         beam_size: int = 1,
         initial_prompt: str | None = TELECOM_PROMPT,
+        without_timestamps: bool = True,
     ) -> None:
         from faster_whisper import WhisperModel
 
@@ -50,6 +51,8 @@ class FasterWhisperSTT:
         )
         self._beam_size = beam_size
         self._initial_prompt = initial_prompt
+        # Zaman damgası tokenları kullanılmıyor; kapatmak çözülecek token sayısını azaltır.
+        self._without_timestamps = without_timestamps
 
     def transcribe(self, clip: AudioClip) -> Transcription:
         audio = resample(clip)
@@ -61,6 +64,7 @@ class FasterWhisperSTT:
             initial_prompt=self._initial_prompt,
             condition_on_previous_text=False,
             vad_filter=False,
+            without_timestamps=self._without_timestamps,
         )
         text = " ".join(segment.text.strip() for segment in segments).strip()
         return Transcription(

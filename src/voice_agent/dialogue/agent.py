@@ -15,6 +15,7 @@ from typing import Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
+from voice_agent.dialogue.cancel import CancelToken
 from voice_agent.dialogue.confirmation import parse_confirmation
 from voice_agent.dialogue.executor import ToolExecutor
 from voice_agent.dialogue.llm import LLM, build_request
@@ -48,6 +49,7 @@ INTENT_SWITCH_PHASES = {
 
 class TurnState(TypedDict):
     conv: ConversationState
+    cancel: CancelToken | None
     user_text: str
     decision: LLMDecision | None
     steps: int
@@ -68,7 +70,9 @@ class DialogueAgent:
         self.state.messages.append(Message(role="assistant", content=GREETING))
         return GREETING
 
-    def handle(self, user_text: str) -> str:
+    def handle(self, user_text: str, cancel: CancelToken | None = None) -> str:
+        """Bir kullanıcı turunu işler. `cancel` iptal edilirse `TurnCancelled` fırlatır:
+        yanıt geçmişe eklenmez, iptal sonrası yeni LLM çağrısı veya araç çağrısı yapılmaz."""
         if self.state.phase == Phase.GREETING:
             self.greet()
         if self.state.phase == Phase.HANDOFF:
@@ -76,12 +80,15 @@ class DialogueAgent:
         result = self._graph.invoke(
             {
                 "conv": self.state,
+                "cancel": cancel,
                 "user_text": user_text,
                 "decision": None,
                 "steps": 0,
                 "reply": None,
             }
         )
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         reply = result["reply"] or HANDOFF_REPLY
         self.state.messages.append(Message(role="assistant", content=reply))
         return reply
@@ -126,7 +133,13 @@ class DialogueAgent:
                 conv.phase = Phase.PACKAGE_CHANGE
         return {}
 
+    @staticmethod
+    def _check(state: TurnState) -> None:
+        if (cancel := state["cancel"]) is not None:
+            cancel.raise_if_cancelled()
+
     def _agent(self, state: TurnState) -> dict[str, object]:
+        self._check(state)
         conv = state["conv"]
         steps = state["steps"] + 1
         if conv.phase == Phase.HANDOFF:
@@ -134,7 +147,7 @@ class DialogueAgent:
         if steps > MAX_STEPS:
             conv.phase = Phase.HANDOFF
             return {"decision": None, "reply": HANDOFF_REPLY, "steps": steps}
-        decision = self.llm.decide(build_request(conv))
+        decision = self.llm.decide(build_request(conv), cancel=state["cancel"])
         if (
             decision.intent is not None
             and conv.authenticated
@@ -152,6 +165,7 @@ class DialogueAgent:
         return "agent"  # yalnızca niyet değişti, yeni aşamanın araçlarıyla tekrar sor
 
     def _tools(self, state: TurnState) -> dict[str, object]:
+        self._check(state)
         decision = state["decision"]
         assert decision is not None and decision.tool_call is not None
         self.executor.execute(state["conv"], decision.tool_call, initiator="llm")

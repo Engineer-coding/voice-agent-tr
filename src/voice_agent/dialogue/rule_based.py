@@ -10,6 +10,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
+from voice_agent.dialogue.cancel import CancelToken
 from voice_agent.dialogue.models import (
     Intent,
     LLMDecision,
@@ -141,7 +142,7 @@ def _heard_identity(texts: list[str]) -> tuple[str | None, date | None]:
 class RuleBasedLLM:
     """Kural tabanlı Türkçe diyalog politikası."""
 
-    def decide(self, request: LLMRequest) -> LLMDecision:
+    def decide(self, request: LLMRequest, cancel: CancelToken | None = None) -> LLMDecision:
         last = _last(request)
         if last is not None and last.role == "tool":
             return LLMDecision(reply=self._verbalize(last, request))

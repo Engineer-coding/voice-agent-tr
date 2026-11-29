@@ -88,18 +88,25 @@ def _percentile(values: list[float], q: float) -> float:
     return float(np.percentile(values, q)) if values else float("nan")
 
 
-async def _read_turn(ws: Any, record: TurnRecord, done: asyncio.Event) -> float | None:
-    """Turun olaylarını okur; ilk ses çerçevesinin alındığı anı döndürür."""
+async def _read_turn(
+    ws: Any, record: TurnRecord, done: asyncio.Event
+) -> tuple[float | None, float]:
+    """Turun olaylarını okur; (ilk ses çerçevesinin alındığı an, toplam ses süresi) döndürür."""
     first_audio: float | None = None
+    audio_s = 0.0
+    rate = 22_050
     while True:
         raw = await asyncio.wait_for(ws.recv(), TURN_TIMEOUT_S)
         if isinstance(raw, bytes):
             if first_audio is None:
                 first_audio = time.perf_counter()
+            audio_s += len(raw) / 2 / rate
             continue
         payload = json.loads(raw)
         kind = payload["type"]
-        if kind == "transcript":
+        if kind == "audio":
+            rate = int(payload["sample_rate"])
+        elif kind == "transcript":
             record.heard = payload["text"]
             if not payload["text"].strip():
                 break
@@ -111,10 +118,11 @@ async def _read_turn(ws: Any, record: TurnRecord, done: asyncio.Event) -> float 
         elif kind in ("end", "error"):
             break
     done.set()
-    return first_audio
+    return first_audio, audio_s
 
 
-async def _turn(ws: Any, name: str, said: str, clip: AudioClip) -> TurnRecord:
+async def _turn(ws: Any, name: str, said: str, clip: AudioClip) -> tuple[TurnRecord, float]:
+    """Bir müşteri turu. (kayıt, asistanın sesinin bitmesi beklenen an) döndürür."""
     record = TurnRecord(dialogue=name, said=said)
     pcm16 = float_to_pcm16(clip.samples)
     speech_bytes = (clip.samples.size - int(TRAILING_SILENCE_S * SAMPLE_RATE)) * 2
@@ -133,12 +141,13 @@ async def _turn(ws: Any, name: str, said: str, clip: AudioClip) -> TurnRecord:
         if done.is_set():
             break
     try:
-        first_audio = await asyncio.wait_for(reader, TURN_TIMEOUT_S)
+        first_audio, audio_s = await asyncio.wait_for(reader, TURN_TIMEOUT_S)
     except TimeoutError:
-        return record  # sunucu yanıt vermedi (ör. konuşma algılanmadı): ölçüm dışı
-    if first_audio is not None:
-        record.client_first_audio_s = first_audio - last_speech_sent
-    return record
+        return record, 0.0  # sunucu yanıt vermedi (ör. konuşma algılanmadı): ölçüm dışı
+    if first_audio is None:
+        return record, 0.0
+    record.client_first_audio_s = first_audio - last_speech_sent
+    return record, first_audio + audio_s
 
 
 async def _run_dialogue(
@@ -159,19 +168,27 @@ async def _run_dialogue(
                     return payload
 
         await next_json("session")
-        # Karşılamanın tüm ses çerçeveleri gelene kadar bekle: sonraki turla karışmasın.
+        # Karşılamanın tüm ses çerçeveleri gelsin ve "çalınsın": müşteri sözünü kesmesin.
         await next_json("reply")
+        greeting_audio = 0.0
+        first: float | None = None
         while True:
             try:
-                await asyncio.wait_for(ws.recv(), 0.5)
+                raw = await asyncio.wait_for(ws.recv(), 0.5)
             except TimeoutError:
                 break
+            if isinstance(raw, bytes):
+                first = first or time.perf_counter()
+                greeting_audio += len(raw) / 2 / 22_050
+        if first is not None:
+            await asyncio.sleep(max(0.0, first + greeting_audio + 0.3 - time.perf_counter()))
 
         for said, clip in clips:
-            record = await _turn(ws, name, said, clip)
+            record, playback_end = await _turn(ws, name, said, clip)
             records.append(record)
-            # Asistanın sesi çalınırken müşteri susar (yarı çift yönlü, Aşama 5'e kadar).
-            await asyncio.sleep(0.5)
+            # Bu ölçüm sıra alan (araya girmeyen) müşteriyi temsil eder: asistan bitirene
+            # kadar bekler. Araya girme ayrı ölçülür.
+            await asyncio.sleep(max(0.3, playback_end + 0.3 - time.perf_counter()))
             if not record.timings or "temsilci" in record.reply:
                 break
     return records
@@ -269,12 +286,19 @@ def main() -> None:
     parser.add_argument("--repeat", type=int, default=2)
     parser.add_argument("--prometheus", default=None)
     parser.add_argument("--out", type=Path, default=Path("eval/reports/realtime"))
+    parser.add_argument("--barge-in-trials", type=int, default=10)
+    parser.add_argument("--noise-trials", type=int, default=3)
     args = parser.parse_args()
 
     tts = PiperTTS(download_piper_voice())
     dialogues = synthesize_dialogues(tts)
     started = time.time()
     records = asyncio.run(run(args.url, dialogues, args.repeat))
+    trials = []
+    if args.barge_in_trials:
+        from voice_agent.evaluation.barge_in_bench import run_trials
+
+        trials = asyncio.run(run_trials(args.url, tts, args.barge_in_trials, args.noise_trials))
     prom = None
     if args.prometheus:
         time.sleep(12)  # son kazıma (5 sn aralık) tamamlansın
@@ -282,11 +306,19 @@ def main() -> None:
         prom = prometheus_quantiles(args.prometheus, window)
 
     markdown = to_markdown(records, prom)
+    if trials:
+        from voice_agent.evaluation.barge_in_bench import to_markdown as barge_in_markdown
+
+        markdown += "\n" + barge_in_markdown(trials)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "realtime.md").write_text(markdown, encoding="utf-8")
     (args.out / "results.json").write_text(
         json.dumps(
-            {"turns": [asdict(r) for r in records], "prometheus": prom},
+            {
+                "turns": [asdict(r) for r in records],
+                "barge_in": [asdict(t) for t in trials],
+                "prometheus": prom,
+            },
             ensure_ascii=False,
             indent=2,
         ),
