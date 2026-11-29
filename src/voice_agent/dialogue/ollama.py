@@ -27,9 +27,19 @@ from typing import Any, ClassVar
 import httpx
 from pydantic import ValidationError
 
+from voice_agent.dialogue.agent import INTENT_SWITCH_PHASES
+from voice_agent.dialogue.cancel import CancelToken
 from voice_agent.dialogue.llm import LLM, StreamingLLM
-from voice_agent.dialogue.models import Intent, LLMDecision, LLMRequest
-from voice_agent.dialogue.prompt import ChatMessage
+from voice_agent.dialogue.models import INTENT_PHASE, Intent, LLMDecision, LLMRequest, ToolSpec
+from voice_agent.dialogue.policy import ALLOWED_TOOLS
+from voice_agent.dialogue.prompt import (
+    SYSTEM_RULES,
+    TOOL_TAG,
+    ChatMessage,
+    render_messages,
+    session_status,
+)
+from voice_agent.tools.schemas import TOOL_ARGS
 
 log = logging.getLogger(__name__)
 
@@ -84,14 +94,34 @@ def decision_schema(request: LLMRequest) -> dict[str, Any]:
     }
 
 
-def tool_guide(request: LLMRequest) -> str:
-    if not request.allowed_tools:
-        return "Bu aşamada araç yok; yalnızca reply ya da intent ver.\n"
-    lines = ["Araçlar:"]
-    for spec in request.allowed_tools:
+def _llm_tools() -> list[ToolSpec]:
+    """LLM'in herhangi bir aşamada görebileceği araçlar (sistem araçları hariç)."""
+    names = sorted({name for tools in ALLOWED_TOOLS.values() for name in tools})
+    return [
+        ToolSpec(
+            name=name,
+            description=(TOOL_ARGS[name].__doc__ or "").strip(),
+            parameters=TOOL_ARGS[name].model_json_schema(),
+        )
+        for name in names
+    ]
+
+
+def _all_tools_text() -> str:
+    lines = ["Araçlar (her aşamada yalnızca izinli olanları kullanabilirsin):"]
+    for spec in _llm_tools():
         params = json.dumps(_strip(spec.parameters).get("properties", {}), ensure_ascii=False)
         lines.append(f"- {spec.name}: {spec.description} Argümanlar: {params}")
     return "\n".join(lines) + "\n"
+
+
+def tool_guide(request: LLMRequest) -> str:
+    """Değişen kısım: yalnızca izinli araç adları (açıklamalar sabit sistem mesajında)."""
+    if not request.allowed_tools:
+        return "Bu aşamada araç yok; yalnızca reply ya da intent ver.\n"
+    return (
+        "Şu an çağırabileceğin araçlar: " + ", ".join(s.name for s in request.allowed_tools) + "\n"
+    )
 
 
 @dataclass(frozen=True)
@@ -116,6 +146,9 @@ class CallStats:
         )
 
 
+STATIC_SYSTEM = SYSTEM_RULES.format(tag=TOOL_TAG) + "\n" + DECISION_RULES + _all_tools_text()
+
+
 class OllamaLLM(StreamingLLM):
     # Bütün örneklerin çağrıları (değerlendirme raporu için).
     stats: ClassVar[list[CallStats]] = []
@@ -138,12 +171,19 @@ class OllamaLLM(StreamingLLM):
         self.think = think
 
     def messages(self, request: LLMRequest) -> list[ChatMessage]:  # type: ignore[override]
-        rendered = super().messages(request)
-        rendered[0] = {
-            "role": "system",
-            "content": rendered[0]["content"] + "\n" + DECISION_RULES + tool_guide(request),
-        }
-        return rendered
+        """Önbelleğe uygun sıra: sabit sistem mesajı + geçmiş + değişen durum en sonda.
+
+        Ollama bir önceki isteğin ortak önekini yeniden kullanır. Aşama ve izinli araçlar
+        sistem mesajının başında olsaydı her aşama değişiminde bütün prompt baştan işlenirdi
+        (4 vCPU'da ~870 token için ~10 sn).
+        """
+        history = render_messages(request)[1:]
+        status = session_status(request) + tool_guide(request)
+        return [
+            {"role": "system", "content": STATIC_SYSTEM},
+            *history,
+            {"role": "system", "content": status},
+        ]
 
     def payload(self, request: LLMRequest) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -175,6 +215,9 @@ class OllamaLLM(StreamingLLM):
                     self.stats.append(CallStats.from_event(event))
                     return
 
+    def decide(self, request: LLMRequest, cancel: CancelToken | None = None) -> LLMDecision:
+        return normalize(super().decide(request, cancel), request)
+
     def parse(self, text: str) -> LLMDecision:
         try:
             data = json.loads(text)
@@ -187,6 +230,29 @@ class OllamaLLM(StreamingLLM):
                 "Ollama çıktısı geçersiz (%s), güvenli yanıta düşülüyor", type(exc).__name__
             )
             return LLMDecision(reply=FALLBACK_REPLY)
+
+
+def normalize(decision: LLMDecision, request: LLMRequest) -> LLMDecision:
+    """Konu değişikliğini durum makinesinin beklediği biçime getirir.
+
+    Küçük modeller "intent" ile birlikte bir yanıt da yazıyor ("Faturanıza bakıyorum"); yanıt
+    turu bitirdiği için yeni aşamanın aracı hiç çağrılmıyordu. Burada:
+    - zaten o konudaysa niyet atılır (döngü olmasın),
+    - gerçek bir konu değişikliğinde yanıt atılır; durum makinesi yeni aşamanın araçlarıyla
+      modele yeniden sorar.
+    Güvenlik buna dayanmaz: aşama değişimi ve araç izinleri yine `agent.py` / `policy.py`'de.
+    """
+    intent = decision.intent
+    if intent is None:
+        return decision
+    switches = request.authenticated and request.phase in INTENT_SWITCH_PHASES
+    if not switches or INTENT_PHASE[intent] == request.phase:
+        if decision.reply is None and decision.tool_call is None:
+            return LLMDecision(reply=FALLBACK_REPLY)  # boş karar döngü yaratmasın
+        return decision.model_copy(update={"intent": None})
+    if decision.tool_call is None:
+        return LLMDecision(intent=intent)
+    return decision
 
 
 def llm_factory_from_env() -> Callable[[], LLM]:

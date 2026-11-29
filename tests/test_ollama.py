@@ -10,12 +10,21 @@ from tests.conftest import DEMO_BIRTH
 from voice_agent.dialogue.agent import DialogueAgent
 from voice_agent.dialogue.cancel import CancelToken, TurnCancelled
 from voice_agent.dialogue.llm import build_request
-from voice_agent.dialogue.models import ConversationState, Message, Phase
+from voice_agent.dialogue.models import (
+    ConversationState,
+    Intent,
+    LLMDecision,
+    LLMRequest,
+    Message,
+    Phase,
+    ToolCall,
+)
 from voice_agent.dialogue.ollama import (
     FALLBACK_REPLY,
     OllamaLLM,
     decision_schema,
     llm_factory_from_env,
+    normalize,
 )
 from voice_agent.dialogue.prompt import LEFT_QUOTE, RIGHT_QUOTE, TOOL_TAG
 from voice_agent.dialogue.rule_based import RuleBasedLLM
@@ -88,8 +97,10 @@ def test_payload_has_rules_allowed_tools_and_envelope() -> None:
     assert isinstance(messages, list)
     system = messages[0]["content"]
     assert "YALNIZCA şu JSON" in system and "get_bill" in system
-    tools_part = system.split("Araçlar:")[1]
-    assert "- get_bill" in tools_part and "- verify_identity" not in tools_part
+    assert "change_package" not in system and "enroll_voice" not in system  # sistem araçları
+    status = messages[-1]
+    assert status["role"] == "system" and "Görüşme aşaması: billing" in status["content"]
+    assert "çağırabileceğin araçlar: get_bill, transfer_to_agent" in status["content"]
     assert messages[1]["content"].startswith(
         f"{LEFT_QUOTE}/arac_sonucu{RIGHT_QUOTE}"
     )  # etiket taklidi yok
@@ -187,8 +198,8 @@ def test_billing_dialogue_through_agent(make_agent: Callable[..., DialogueAgent]
     called = [e.name for e in agent.state.tool_log if e.allowed]
     assert called == [ToolName.VERIFY_IDENTITY, ToolName.GET_BILL]
     last = fake.requests[-1]["messages"]
-    assert isinstance(last, list) and last[-1]["role"] == "tool"
-    assert '"total"' in last[-1]["content"]  # fatura verisi zarfta modele döndü
+    assert isinstance(last, list) and last[-2]["role"] == "tool"
+    assert '"total"' in last[-2]["content"]  # fatura verisi zarfta modele döndü
 
 
 def test_llm_tries_forbidden_tool_and_is_blocked(make_agent: Callable[..., DialogueAgent]) -> None:
@@ -231,3 +242,41 @@ def test_call_stats_are_recorded_and_summarized() -> None:
     assert "| 1 | 1.50 | 1.50 | 600 | 40.0 | 600 |" in table
     assert summarize_calls([]) == ""
     OllamaLLM.stats.clear()
+
+
+def test_prompt_prefix_is_stable_across_phases() -> None:
+    """Önbellek: aşama değişince yalnızca son mesaj değişir, önek aynı kalır."""
+    llm = FakeOllama([]).llm()
+    history = [Message(role="user", content="Merhaba")]
+    auth = llm.messages(
+        build_request(ConversationState(phase=Phase.AUTHENTICATION, messages=history))
+    )
+    bill = llm.messages(
+        build_request(ConversationState(phase=Phase.BILLING, authenticated=True, messages=history))
+    )
+    assert auth[:-1] == bill[:-1] and auth[-1] != bill[-1]
+
+
+def _req(phase: Phase, authenticated: bool = True) -> LLMRequest:
+    return build_request(ConversationState(phase=phase, authenticated=authenticated))
+
+
+def test_normalize_intent_switch_drops_reply() -> None:
+    decision = LLMDecision(reply="Faturanıza bakıyorum.", intent=Intent.BILLING)
+    assert normalize(decision, _req(Phase.INTENT)) == LLMDecision(intent=Intent.BILLING)
+
+
+def test_normalize_same_topic_drops_intent() -> None:
+    decision = LLMDecision(reply="Tabii.", intent=Intent.BILLING)
+    assert normalize(decision, _req(Phase.BILLING)) == LLMDecision(reply="Tabii.")
+    only_intent = LLMDecision(intent=Intent.BILLING)
+    assert normalize(only_intent, _req(Phase.BILLING)).reply == FALLBACK_REPLY  # döngü yok
+
+
+def test_normalize_ignores_intent_before_authentication() -> None:
+    decision = LLMDecision(intent=Intent.BILLING)
+    assert normalize(decision, _req(Phase.AUTHENTICATION, False)).reply == FALLBACK_REPLY
+    tool = LLMDecision(
+        intent=Intent.BILLING, tool_call=ToolCall(name=ToolName.GET_BILL, arguments={})
+    )
+    assert normalize(tool, _req(Phase.INTENT)) == tool  # araç yeni aşamada izinle kontrol edilir

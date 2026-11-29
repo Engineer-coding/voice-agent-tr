@@ -24,12 +24,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Qwen3-30B-A3B (q4, ~18 GB) bu makinenin 16 GB belleğine sığmadı (OOM, ADR 0010).
         include:
-          - model: qwen3:30b-a3b-instruct-2507-q4_K_M
-            think: ""
           - model: qwen3:8b
             think: "0"
-          - model: gemma3:12b
+          - model: qwen3:4b
+            think: "0"
+          - model: gemma3:4b
             think: ""
     env:
       LLM_BACKEND: ollama
