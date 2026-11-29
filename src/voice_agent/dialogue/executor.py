@@ -7,6 +7,7 @@ from pydantic import BaseModel, ValidationError
 
 from voice_agent.dialogue.models import ConversationState, Message, Phase, ToolCall, ToolLogEntry
 from voice_agent.dialogue.policy import ToolNotAllowedError, check_tool_allowed
+from voice_agent.telemetry.tracing import set_text, span
 from voice_agent.tools.crm_client import CRMClient, CRMError
 from voice_agent.tools.schemas import (
     TOOL_ARGS,
@@ -40,6 +41,19 @@ class ToolExecutor:
         Hata durumunda istisna fırlatmaz; hatayı veri olarak döndürür ki LLM müşteriye
         uygun bir yanıt verebilsin.
         """
+        with span(
+            f"tool.{call.name}", **{"tool.name": str(call.name), "initiator": initiator}
+        ) as s:
+            message = self._execute(state, call, initiator)
+            entry = state.tool_log[-1]
+            s.set_attribute("allowed", entry.allowed)
+            if entry.error:
+                set_text(s, "tool.error", entry.error)
+            return message
+
+    def _execute(
+        self, state: ConversationState, call: ToolCall, initiator: Literal["llm", "system"]
+    ) -> Message:
         log = ToolLogEntry(
             name=call.name, arguments=_redact(call.arguments), initiator=initiator, allowed=False
         )

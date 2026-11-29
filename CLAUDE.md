@@ -37,7 +37,8 @@ Varsayım: GPU yok, her şey CPU'da çalışmalı.
 - `make check`: lint + typecheck + test
 - `make chat`: terminalden asistanla yazışma (kural tabanlı LLM, sahte CRM süreç içinde)
 - `make crm`: sahte CRM servisini 8100 portunda çalıştır
-- `make up` / `make down`: Docker Compose (ağ geçidi + istemci :8000, sahte CRM, Redis, Prometheus :9090, Grafana :3000)
+- `make up` / `make down` (ya da kökte `docker compose up --wait`): ağ geçidi + istemci :8000, sahte CRM, Redis, Prometheus :9090, Grafana :3000, Jaeger :16686
+- `make kind-up` / `make kind-down`: kind üzerinde Kubernetes (`deploy/k8s`)
 - `make serve`: ağ geçidini Docker olmadan çalıştır (ses modelleri ilk açılışta iner)
 - `make bench-stt` / `make bench-realtime`: STT karşılaştırması / çalışan yığında gecikme ölçümü (uzun; GitHub Actions'ta çalıştır)
 - Ses izi EER ölçümü: GitHub Actions "Konuşmacı doğrulama ölçümü" (LibriSpeech test-clean)

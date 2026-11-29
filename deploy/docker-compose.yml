@@ -15,6 +15,14 @@ services:
       END_SILENCE_MS: ${END_SILENCE_MS:-600}
       BARGE_IN_GATE_DBFS: ${BARGE_IN_GATE_DBFS:--45}
       SPEAKER_VERIFICATION: ${SPEAKER_VERIFICATION:-1}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # İzler (ADR 0009): Jaeger'a gider; Langfuse anahtarları verilirse oraya da.
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
+      RATE_LIMIT_CONNECTIONS_PER_MIN: ${RATE_LIMIT_CONNECTIONS_PER_MIN:-30}
+      RATE_LIMIT_TEXT_PER_MIN: ${RATE_LIMIT_TEXT_PER_MIN:-20}
     volumes:
       # Whisper, Piper ve ses izi modelleri ilk açılışta indirilir; yeniden başlatmada tekrar inmesin.
       - models:/root/.cache/huggingface
@@ -23,11 +31,15 @@ services:
         condition: service_healthy
       mock-crm:
         condition: service_healthy
+      jaeger:
+        condition: service_started
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
-      interval: 10s
+      # /ready: modeller yüklendi ve Redis erişilebilir (ilk açılışta modeller iner).
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready')"]
+      interval: 5s
       timeout: 3s
       retries: 3
+      start_period: 300s
 
   mock-crm:
     build:
@@ -52,6 +64,13 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"  # arayüz
 
   prometheus:
     image: prom/prometheus:v2.55.1
@@ -78,6 +97,7 @@ services:
       - "3000:3000"
     depends_on:
       - prometheus
+      - jaeger
 
 volumes:
   models:

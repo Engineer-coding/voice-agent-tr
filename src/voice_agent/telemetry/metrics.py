@@ -8,9 +8,12 @@ Adımlar:
 - `first_audio`: konuşma bitti → ilk ses istemciye gönderildi (kullanıcının hissettiği gecikme)
 """
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 
 from prometheus_client import CollectorRegistry, Counter, Histogram
+
+from voice_agent.dialogue.models import ToolLogEntry
 
 STEPS = ("vad", "stt", "llm", "tts_first", "first_audio")
 BUCKETS = (0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 6.0, 10.0)
@@ -62,6 +65,20 @@ class VoiceMetrics:
             ["kind"],
             registry=self.registry,
         )
+
+        self.tool_calls = Counter(
+            "voice_tool_calls",
+            "Araç çağrıları: ok (çalıştı), error (CRM hatası), blocked (izin ya da şema reddi)",
+            ["tool", "initiator", "outcome"],
+            registry=self.registry,
+        )
+
+    def observe_tools(self, entries: Sequence[ToolLogEntry]) -> None:
+        for entry in entries:
+            outcome = "blocked" if not entry.allowed else ("error" if entry.error else "ok")
+            self.tool_calls.labels(
+                tool=str(entry.name), initiator=entry.initiator, outcome=outcome
+            ).inc()
 
     def observe(self, timings: TurnTimings, source: str = "voice") -> None:
         for step, value in asdict(timings).items():

@@ -17,6 +17,7 @@ from voice_agent.gateway.voice import POLICY_VIOLATION, VoiceSession
 from voice_agent.security.masking import configure_logging
 from voice_agent.security.ratelimit import Limits, RateLimiter, limiter_from_env
 from voice_agent.telemetry.metrics import VoiceMetrics
+from voice_agent.telemetry.tracing import setup_tracing
 
 TOO_MANY_CONNECTIONS = "Çok fazla bağlantı denemesi, lütfen biraz sonra tekrar deneyin."
 DEFAULT_CLIENT_DIR = Path(__file__).resolve().parents[3] / "client"
@@ -112,4 +113,5 @@ def create_app(
 def default_app() -> FastAPI:
     """uvicorn --factory için: gerçek modeller, ortam değişkenlerinden ayarlar."""
     configure_logging(os.environ.get("LOG_LEVEL", "INFO"))
+    setup_tracing()
     return create_app()

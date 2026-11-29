@@ -52,6 +52,7 @@ from voice_agent.gateway.engine import Engine
 from voice_agent.gateway.sessions import SessionStore
 from voice_agent.security.ratelimit import Limits
 from voice_agent.telemetry.metrics import TurnTimings, VoiceMetrics
+from voice_agent.telemetry.tracing import span
 
 log = logging.getLogger(__name__)
 
@@ -356,7 +357,8 @@ class VoiceSession:
     async def _check_short_speech(self, utterance: Utterance) -> None:
         started = time.perf_counter()
         clip = AudioClip(utterance.samples, SAMPLE_RATE)
-        result = await run_exclusive(self.engine.stt_lock, self.engine.stt.transcribe, clip)
+        with span("stt", **{"audio.seconds": round(clip.duration_s, 3), "barge_in_check": True}):
+            result = await run_exclusive(self.engine.stt_lock, self.engine.stt.transcribe, clip)
         transcript = result.text.strip()
         if is_backchannel(transcript):
             return
@@ -441,8 +443,13 @@ class VoiceSession:
         token: CancelToken,
         transcript: str | None,
     ) -> None:
+        attributes = {
+            "session.id": self.session_id,
+            "source": "text" if utterance is None else "voice",
+        }
         try:
-            await self._turn_body(utterance, text, start, token, transcript)
+            with span("voice.turn", **attributes):
+                await self._turn_body(utterance, text, start, token, transcript)
         except (asyncio.CancelledError, TurnCancelled):
             raise asyncio.CancelledError from None
         except WebSocketDisconnect:
@@ -468,9 +475,10 @@ class VoiceSession:
             vad_s = utterance.endpoint_delay_s
             if transcript is None:
                 clip = AudioClip(utterance.samples, SAMPLE_RATE)
-                transcription = await run_exclusive(
-                    self.engine.stt_lock, self.engine.stt.transcribe, clip
-                )
+                with span("stt", **{"audio.seconds": round(clip.duration_s, 3)}):
+                    transcription = await run_exclusive(
+                        self.engine.stt_lock, self.engine.stt.transcribe, clip
+                    )
                 transcript = transcription.text.strip()
             user_text = transcript
             source = "voice"
@@ -487,17 +495,22 @@ class VoiceSession:
         await self._wait_agent_idle()
         voice = None
         if utterance is not None and self.engine.speaker is not None and self.agent.wants_voice():
-            voice = await asyncio.to_thread(voice_sample, self.engine.speaker, utterance)
+            with span("speaker.embed"):
+                voice = await asyncio.to_thread(voice_sample, self.engine.speaker, utterance)
             token.raise_if_cancelled()
+        first_tool = len(self.agent.state.tool_log)
         job = asyncio.ensure_future(asyncio.to_thread(self.agent.handle, user_text, token, voice))
         job.add_done_callback(_consume_exception)
         self._agent_job = job
         reply = await asyncio.shield(job)
         llm_done = time.perf_counter()
         await self.store.save(self.session_id, self.agent.state)
+        self.metrics.observe_tools(self.agent.state.tool_log[first_tool:])
         await self._send_json({"type": "reply", "text": reply})
 
-        tts_first, first_audio_at = await self._speak(reply, token)
+        with span("tts") as tts_span:
+            tts_first, first_audio_at = await self._speak(reply, token)
+            tts_span.set_attribute("tts.first_sentence_s", round(tts_first, 4))
         timings = TurnTimings(
             vad=vad_s,
             stt=stt_done - start,

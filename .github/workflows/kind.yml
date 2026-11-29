@@ -1,0 +1,39 @@
+name: Kubernetes (kind)
+
+# Kubernetes manifestlerini gerçek bir kind kümesinde dener: imaj, sondalar, servisler.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "deploy/k8s/**"
+      - "Dockerfile"
+      - ".github/workflows/kind.yml"
+
+jobs:
+  kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: voice-agent
+          config: deploy/k8s/kind-config.yaml
+      - name: İmajı derle ve kümeye yükle
+        run: |
+          docker build -t voice-agent-tr:local .
+          kind load docker-image voice-agent-tr:local --name voice-agent
+      - name: Uygula
+        run: kubectl apply -k deploy/k8s
+      - name: Hazır olmasını bekle (modeller iner)
+        run: kubectl -n voice-agent wait --for=condition=available deployment --all --timeout=600s
+      - name: Demo görüşmesi
+        run: |
+          curl --fail -s http://localhost:8000/ready
+          kubectl -n voice-agent exec deploy/gateway -- uv run --no-dev --no-sync \
+            python -c "import asyncio; from voice_agent.evaluation.demo_check import conversation; [print(r) for r in asyncio.run(conversation('http://localhost:8000'))]"
+      - name: Durum
+        if: always()
+        run: |
+          kubectl -n voice-agent get pods,svc,pvc -o wide
+          kubectl -n voice-agent logs deploy/gateway --tail 100 || true

@@ -1,0 +1,3 @@
+# Depo kökünden tek komut: `docker compose up` (ayrıntılar deploy/docker-compose.yml'de).
+include:
+  - deploy/docker-compose.yml

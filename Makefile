@@ -1,4 +1,4 @@
-.PHONY: install lint format typecheck test eval bench-stt bench-realtime serve check chat crm up down
+.PHONY: install lint format typecheck test eval bench-stt bench-realtime serve check chat crm up down kind-up kind-down
 
 install:
 	uv sync
@@ -47,7 +47,17 @@ crm:
 	uv run uvicorn mock_crm.app:default_app --factory --port 8100
 
 up:
-	docker compose -f deploy/docker-compose.yml up --build
+	docker compose up --build
 
 down:
-	docker compose -f deploy/docker-compose.yml down
+	docker compose down
+
+kind-up:  ## kind üzerinde Kubernetes demosu (http://localhost:8000)
+	kind create cluster --name voice-agent --config deploy/k8s/kind-config.yaml
+	docker build -t voice-agent-tr:local .
+	kind load docker-image voice-agent-tr:local --name voice-agent
+	kubectl apply -k deploy/k8s
+	kubectl -n voice-agent wait --for=condition=available deployment --all --timeout=600s
+
+kind-down:
+	kind delete cluster --name voice-agent
