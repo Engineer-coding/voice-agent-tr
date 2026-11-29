@@ -2,7 +2,7 @@
 
 Telekom müşteri hizmetleri için Türkçe, gerçek zamanlı, araya girilebilen ve araç kullanan sesli asistan.
 
-> Durum: Aşama 6 (sesle kimlik doğrulama). Ayrıntılı plan ve kurallar için [CLAUDE.md](CLAUDE.md).
+> Durum: Aşama 8 (gözlemlenebilirlik ve dağıtım). Ayrıntılı plan ve kurallar için [CLAUDE.md](CLAUDE.md).
 
 ## Hızlı başlangıç
 
@@ -12,14 +12,22 @@ Gereksinimler: [uv](https://docs.astral.sh/uv/), Docker.
 make install      # bağımlılıklar
 make check        # lint + tip denetimi + testler
 make chat         # terminalden asistanla yazış (API anahtarı gerekmez)
-make up           # Docker Compose: ağ geçidi, sahte CRM, Redis, Prometheus, Grafana
 ```
 
-`make up` sonrası:
+Yalnızca Docker ile demo (yeni bir makinede 5 dakikanın altında, CI her PR'da ölçer):
+
+```bash
+docker compose up --wait   # ağ geçidi, sahte CRM, Redis, Prometheus, Grafana, Jaeger
+```
+
+Sonra:
 
 - Sesli asistan: http://localhost:8000 (Başlat'a basıp mikrofona izin verin). İlk açılışta
-  Whisper ve Piper modelleri iner; `http://localhost:8000/ready` 200 dönünce hazırdır.
-- Gecikme panosu: http://localhost:3000 (Grafana, adım bazında p50/p95)
+  Whisper, Piper ve ses izi modelleri iner; `--wait` model yüklenince döner (`/ready`).
+- Pano: http://localhost:3000 (Grafana: adım bazında gecikme, araya girme, araç çağrıları,
+  engellenen çağrılar, oran sınırları)
+- İzler: http://localhost:16686 (Jaeger: her tur için STT, LLM, araç, TTS adımları)
+- Kubernetes: `make kind-up` (kind kümesi, http://localhost:8000)
 
 Demo müşteri (kurgusal): telefon `0532 123 45 67`, doğum tarihi `14.05.1990`.
 
@@ -78,6 +86,14 @@ Güncel sonuçlar (kural tabanlı LLM, henüz gerçek model bağlı değil):
 - Oran sınırları: IP başına bağlantı, bağlantı başına ses ve yazılı mesaj hızı, numara başına
   başarısız kimlik denemesi (15 dakikada 5, sonra temsilciye aktarma).
 - Sesle doğrulanan müşteri paket değişikliğinden önce doğum tarihini de söyler.
+
+## Gözlemlenebilirlik
+
+[ADR 0009](docs/adr/0009-gozlemlenebilirlik-ve-dagitim.md): Her tur bir OpenTelemetry izidir
+(`voice.turn` → `stt`, `dialogue` → `llm.decide`, `tool.*`, `tts`). İzler compose'da Jaeger'a,
+`LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_HOST` verilirse Langfuse'a da gider.
+İzlerdeki metinler maskelidir. Prometheus metrikleri `/metrics`'te, sağlık `/health` (süreç)
+ve `/ready` (modeller ve Redis).
 
 ## Gerçek zamanlı akış
 

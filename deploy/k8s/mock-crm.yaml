@@ -1,0 +1,40 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-crm
+spec:
+  replicas: 1  # SQLite: tek kopya
+  selector:
+    matchLabels: {app: mock-crm}
+  template:
+    metadata:
+      labels: {app: mock-crm}
+    spec:
+      containers:
+        - name: mock-crm
+          image: voice-agent-tr:local
+          imagePullPolicy: IfNotPresent
+          command: ["uv", "run", "--no-dev", "--no-sync", "uvicorn", "mock_crm.app:default_app",
+                    "--factory", "--host", "0.0.0.0", "--port", "8100"]
+          env:
+            - {name: MOCK_CRM_DB, value: /data/mock_crm.sqlite3}
+            - {name: VOICE_THRESHOLD, value: "0.5"}
+          ports: [{containerPort: 8100}]
+          readinessProbe:
+            httpGet: {path: /health, port: 8100}
+            periodSeconds: 5
+          volumeMounts: [{name: data, mountPath: /data}]
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+      volumes:
+        - name: data
+          emptyDir: {}  # demo verisi açılışta üretilir
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-crm
+spec:
+  selector: {app: mock-crm}
+  ports: [{port: 8100, targetPort: 8100}]

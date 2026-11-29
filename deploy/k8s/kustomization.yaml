@@ -1,0 +1,12 @@
+# kind üzerinde demo (ADR 0009): make kind-up
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: voice-agent
+resources:
+  - namespace.yaml
+  - redis.yaml
+  - mock-crm.yaml
+  - gateway.yaml
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: voice-agent-tr
