@@ -47,7 +47,7 @@ crm:
 	uv run uvicorn mock_crm.app:default_app --factory --port 8100
 
 up:
-	docker compose -f deploy/docker-compose.yml up --build
+	docker compose up --build
 
 down:
-	docker compose -f deploy/docker-compose.yml down
+	docker compose down

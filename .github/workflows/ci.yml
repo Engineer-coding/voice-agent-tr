@@ -41,18 +41,45 @@ jobs:
           path: eval/reports/
 
   compose:
+    # Aşama 8 kabulü: temiz bir makinede `docker compose up` ile demo 5 dakikada çalışır.
+    # GitHub'ın her işi yeni bir sanal makinede başlar: imaj önbelleği ve model önbelleği yoktur.
+    name: compose (yeni makinede 5 dakikada demo)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Docker Compose ile ayağa kaldır
-        run: docker compose -f deploy/docker-compose.yml up --build -d --wait
-      - name: Sağlık kontrolü
+      - name: Başlangıç zamanı
+        run: echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - name: docker compose up (derleme, modellerin inmesi, /ready)
+        run: docker compose up --build --detach --wait --wait-timeout 600
+      - name: Hazır olma süresi
+        run: echo "READY=$(date +%s)" >> "$GITHUB_ENV"
+      - name: Demo görüşmesi ve gözlemlenebilirlik denetimi
+        run: docker compose exec -T gateway uv run --no-dev --no-sync python -m voice_agent.evaluation.demo_check
+      - name: Sağlık uçları (makineden)
         run: |
-          curl --fail --retry 5 --retry-delay 2 http://localhost:8000/health
-          curl --fail --retry 5 --retry-delay 2 -o /dev/null http://localhost:8000/
-          curl --fail --retry 10 --retry-delay 3 http://localhost:9090/-/ready
-          curl --fail --retry 10 --retry-delay 3 http://localhost:3000/api/health
-          curl --fail -s http://localhost:8000/metrics | grep -q voice_sessions_total
+          curl --fail -s http://localhost:8000/ready
+          curl --fail -s -o /dev/null http://localhost:8000/
+          curl --fail -s http://localhost:9090/-/ready
+          curl --fail -s http://localhost:3000/api/health
+          curl --fail -s -o /dev/null http://localhost:16686/
+      - name: Süre (hedef < 5 dakika)
+        run: |
+          now=$(date +%s)
+          ready=$((READY - STARTED)); total=$((now - STARTED))
+          {
+            echo "## Yeni makinede demo"
+            echo ""
+            echo "| Adım | Süre |"
+            echo "| --- | --- |"
+            echo "| docker compose up → /ready (derleme + modeller) | ${ready} sn |"
+            echo "| Demo görüşmesi dahil toplam | ${total} sn |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "hazır: ${ready} sn, toplam: ${total} sn"
+          test "$total" -le 300
+      - name: Günlükler
+        if: failure()
+        run: docker compose logs --tail 200
       - name: Kapat
         if: always()
-        run: docker compose -f deploy/docker-compose.yml down
+        run: docker compose down

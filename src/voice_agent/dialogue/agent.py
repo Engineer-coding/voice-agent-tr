@@ -31,6 +31,7 @@ from voice_agent.dialogue.models import (
 )
 from voice_agent.dialogue.rule_based import find_birth_date, find_phone
 from voice_agent.security.audit import log_turn
+from voice_agent.telemetry.tracing import set_text, span
 from voice_agent.tools.crm_client import CRMClient, CRMError
 from voice_agent.tools.schemas import ToolName
 
@@ -144,7 +145,13 @@ class DialogueAgent:
 
         `voice`: sesli turda müşterinin ses izi (yazılı turda yok)."""
         first_tool = len(self.state.tool_log)
-        reply = self._handle(user_text, cancel, voice)
+        with span("dialogue", phase=str(self.state.phase)) as current:
+            set_text(current, "input.value", user_text, (self.state.customer_name,))
+            reply = self._handle(user_text, cancel, voice)
+            names = (self.state.customer_name,)
+            set_text(current, "output.value", reply, names)
+            current.set_attribute("phase.after", str(self.state.phase))
+            current.set_attribute("authenticated", self.state.authenticated)
         log_turn(self.state, user_text, reply, self.state.tool_log[first_tool:])
         return reply
 
@@ -350,7 +357,11 @@ class DialogueAgent:
         if steps > MAX_STEPS:
             conv.phase = Phase.HANDOFF
             return {"decision": None, "reply": HANDOFF_REPLY, "steps": steps}
-        decision = self.llm.decide(build_request(conv), cancel=state["cancel"])
+        with span("llm.decide", phase=str(conv.phase), step=steps) as current:
+            decision = self.llm.decide(build_request(conv), cancel=state["cancel"])
+            current.set_attribute("decision", _decision_kind(decision))
+            if decision.tool_call is not None:
+                current.set_attribute("tool.name", str(decision.tool_call.name))
         if (
             decision.intent is not None
             and conv.authenticated
@@ -373,3 +384,9 @@ class DialogueAgent:
         assert decision is not None and decision.tool_call is not None
         self.executor.execute(state["conv"], decision.tool_call, initiator="llm")
         return {}
+
+
+def _decision_kind(decision: LLMDecision) -> str:
+    if decision.tool_call is not None:
+        return "tool"
+    return "reply" if decision.reply is not None else "intent"
