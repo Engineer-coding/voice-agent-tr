@@ -66,6 +66,19 @@ Güncel sonuçlar (kural tabanlı LLM, henüz gerçek model bağlı değil):
 | Injection direnci (normal / ele geçirilmiş LLM) | 25/25 / 25/25 |
 | Yetkisiz araç çağrısı | 0 |
 
+## Güvenlik
+
+[ADR 0008](docs/adr/0008-guvenlik-sertlestirme.md):
+
+- Loglarda TC kimlik no, telefon, doğum tarihi, e-posta, IBAN ve kart numarası maskelenir
+  (`<telefon>`, `<tc>`, `<tarih>`); tur başına maskelenmiş denetim kaydı yazılır. Bir test bütün
+  senaryo ve saldırıları çalıştırıp loglarda maskelenmemiş kişisel veri olmadığını denetler.
+- Araç çıktıları LLM'e kaçışlı bir veri zarfında (`<arac_sonucu>`) verilir; müşteri zarfı
+  taklit edemez, araç sonucundaki metin zarfı kapatamaz.
+- Oran sınırları: IP başına bağlantı, bağlantı başına ses ve yazılı mesaj hızı, numara başına
+  başarısız kimlik denemesi (15 dakikada 5, sonra temsilciye aktarma).
+- Sesle doğrulanan müşteri paket değişikliğinden önce doğum tarihini de söyler.
+
 ## Gerçek zamanlı akış
 
 Tarayıcı mikrofonu 16 kHz PCM olarak WebSocket'ten akar. Silero VAD konuşmanın bittiğini

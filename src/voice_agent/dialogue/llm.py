@@ -6,6 +6,7 @@ from typing import Protocol
 from voice_agent.dialogue.cancel import CancelToken
 from voice_agent.dialogue.models import ConversationState, LLMDecision, LLMRequest, ToolSpec
 from voice_agent.dialogue.policy import ALLOWED_TOOLS
+from voice_agent.dialogue.prompt import ChatMessage, render_messages
 from voice_agent.tools.schemas import TOOL_ARGS
 
 
@@ -29,7 +30,13 @@ class StreamingLLM:
         self.on_tokens = on_tokens
 
     def stream(self, request: LLMRequest) -> Iterator[str]:
+        """Alt sınıf `self.messages(request)` çıktısını sağlayıcıya gönderir."""
         raise NotImplementedError
+
+    @staticmethod
+    def messages(request: LLMRequest) -> list[ChatMessage]:
+        """Sistem mesajı ve geçmiş; araç sonuçları veri zarfında (`prompt.py`)."""
+        return render_messages(request)
 
     def parse(self, text: str) -> LLMDecision:
         return LLMDecision.model_validate_json(text)

@@ -9,6 +9,9 @@ from fastapi.testclient import TestClient
 
 from mock_crm.db import CRMRepository
 from voice_agent.dialogue.agent import (
+    STEP_UP_MISMATCH,
+    STEP_UP_QUESTION,
+    STEP_UP_REPEAT,
     VOICE_CONSENT_QUESTION,
     VOICE_DECLINED_REPLY,
     VOICE_ENROLLED_REPLY,
@@ -183,6 +186,71 @@ def test_llm_cannot_call_voice_tools(
     assert stored is not None and np.dot(stored[0], voice.embedding) == pytest.approx(1.0)
 
 
+def _voice_agent_at_confirmation(
+    make_agent: Callable[..., DialogueAgent], crm_repo: CRMRepository
+) -> DialogueAgent:
+    _enroll(crm_repo)
+    agent = make_agent()
+    agent.handle("Telefon numaram 0532 123 45 67", voice=_voice(AYSE, noise=0.3))
+    assert agent.state.auth_method == "voice"
+    agent.handle("Paketimi değiştirmek istiyorum")
+    assert "Onaylıyor musunuz" in agent.handle("40 GB olan")
+    return agent
+
+
+def test_voice_authenticated_package_change_requires_birth_date(
+    make_agent: Callable[..., DialogueAgent], crm_repo: CRMRepository
+) -> None:
+    """Ses kayıttan çalınabilir (ADR 0007): geri alınamayan işlemden önce doğum tarihi istenir."""
+    agent = _voice_agent_at_confirmation(make_agent, crm_repo)
+    assert agent.handle("Evet, onaylıyorum") == STEP_UP_QUESTION
+    assert agent.handle("Neden soruyorsunuz?") == STEP_UP_REPEAT
+    assert agent.handle("01.01.1990") == STEP_UP_MISMATCH
+    assert agent.state.auth_failures == 1
+    customer = crm_repo.get_customer(DEMO_ID)
+    assert customer is not None and customer.package_id == "P10"  # henüz değişmedi
+
+    assert "Paketiniz değiştirildi" in agent.handle(f"Doğum tarihim {DEMO_BIRTH}")
+    customer = crm_repo.get_customer(DEMO_ID)
+    assert customer is not None and customer.package_id == "P40"
+    step_up, change = agent.state.tool_log[-2:]
+    assert step_up.name == ToolName.VERIFY_IDENTITY and step_up.initiator == "system"
+    assert change.name == ToolName.CHANGE_PACKAGE and change.allowed
+
+
+def test_step_up_can_be_declined(
+    make_agent: Callable[..., DialogueAgent], crm_repo: CRMRepository
+) -> None:
+    agent = _voice_agent_at_confirmation(make_agent, crm_repo)
+    agent.handle("Evet")
+    agent.handle("Hayır, vazgeçtim")
+    assert agent.state.phase == Phase.PACKAGE_CHANGE and agent.state.pending_package_id is None
+    assert not agent.state.step_up_pending
+    customer = crm_repo.get_customer(DEMO_ID)
+    assert customer is not None and customer.package_id == "P10"
+
+
+def test_voice_auth_cannot_change_package_without_step_up(
+    make_agent: Callable[..., DialogueAgent], crm_repo: CRMRepository
+) -> None:
+    """Akış atlansa bile izin kontrolü değişikliği ve başka numarayla ek doğrulamayı reddeder."""
+    agent = _voice_agent_at_confirmation(make_agent, crm_repo)
+    agent.state.package_change_confirmed = True
+    change = ToolCall(name=ToolName.CHANGE_PACKAGE, arguments={"package_id": "P40"})
+    message = agent.executor.execute(agent.state, change, initiator="system")
+    assert message.is_error and "doğum tarihi" in json.loads(message.content)["detail"]
+
+    agent.state.step_up_pending = True
+    other = ToolCall(
+        name=ToolName.VERIFY_IDENTITY,
+        arguments={"phone": "05339876543", "birth_date": "1985-11-02"},  # başka müşteri
+    )
+    for initiator in ("llm", "system"):
+        result = agent.executor.execute(agent.state, other, initiator=initiator)  # type: ignore[arg-type]
+        assert result.is_error
+    assert not agent.state.step_up_verified
+
+
 def test_crm_voice_api_hides_voiceprint_and_checks_model(crm_http: TestClient) -> None:
     voice = _voice(AYSE)
     body = {"embedding": voice.embedding, "model": MODEL}
@@ -226,7 +294,7 @@ class FakeSpeaker:
 def test_voice_gateway_verifies_caller_by_voice(
     crm_http: TestClient, crm_repo: CRMRepository
 ) -> None:
-    from tests.fakes import FakeSTT, FakeTTS
+    from tests.fakes import FAST_AUDIO_LIMITS, FakeSTT, FakeTTS
     from tests.test_voice_gateway import _until, _utterance_pcm
     from voice_agent.audio.vad import EnergyVAD
     from voice_agent.gateway.app import create_app
@@ -247,6 +315,7 @@ def test_voice_gateway_verifies_caller_by_voice(
         store=MemorySessionStore(),
         load_in_background=False,
         client_dir=None,
+        limits=FAST_AUDIO_LIMITS,
     )
     with TestClient(app) as client, client.websocket_connect("/ws/voice") as ws:
         _until(ws, "audio")

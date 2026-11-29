@@ -56,6 +56,13 @@ class VoiceMetrics:
             registry=self.registry,
         )
 
+        self.rate_limited = Counter(
+            "voice_rate_limited",
+            "Oran sınırı yüzünden reddedilen istekler: connection, audio, text",
+            ["kind"],
+            registry=self.registry,
+        )
+
     def observe(self, timings: TurnTimings, source: str = "voice") -> None:
         for step, value in asdict(timings).items():
             self.step_seconds.labels(step=step).observe(value)

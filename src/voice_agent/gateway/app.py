@@ -13,9 +13,12 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from voice_agent import __version__
 from voice_agent.gateway.engine import Engine, EngineHolder, engine_from_env
 from voice_agent.gateway.sessions import MemorySessionStore, RedisSessionStore, SessionStore
-from voice_agent.gateway.voice import VoiceSession
+from voice_agent.gateway.voice import POLICY_VIOLATION, VoiceSession
+from voice_agent.security.masking import configure_logging
+from voice_agent.security.ratelimit import Limits, RateLimiter, limiter_from_env
 from voice_agent.telemetry.metrics import VoiceMetrics
 
+TOO_MANY_CONNECTIONS = "Çok fazla bağlantı denemesi, lütfen biraz sonra tekrar deneyin."
 DEFAULT_CLIENT_DIR = Path(__file__).resolve().parents[3] / "client"
 
 
@@ -30,10 +33,14 @@ def create_app(
     metrics: VoiceMetrics | None = None,
     client_dir: Path | None = None,
     load_in_background: bool = True,
+    limiter: RateLimiter | None = None,
+    limits: Limits | None = None,
 ) -> FastAPI:
     holder = EngineHolder(engine_factory)
     sessions = store or store_from_env()
     voice_metrics = metrics or VoiceMetrics()
+    rate_limiter = limiter or limiter_from_env()
+    session_limits = limits or Limits.from_env()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -72,6 +79,12 @@ def create_app(
     @app.websocket("/ws/voice")
     async def voice(websocket: WebSocket) -> None:
         await websocket.accept()
+        ip = websocket.client.host if websocket.client else "bilinmiyor"
+        if not await rate_limiter.hit(f"conn:{ip}", session_limits.connections_per_ip, 60):
+            voice_metrics.rate_limited.labels(kind="connection").inc()
+            await websocket.send_json({"type": "error", "message": TOO_MANY_CONNECTIONS})
+            await websocket.close(code=POLICY_VIOLATION)
+            return
         engine = holder.engine
         if engine is None:
             message = "Ses modelleri yükleniyor, birazdan tekrar deneyin."
@@ -81,7 +94,12 @@ def create_app(
             await websocket.close(code=1013)
             return
         session = await VoiceSession.open(
-            websocket, engine, sessions, voice_metrics, websocket.query_params.get("session_id")
+            websocket,
+            engine,
+            sessions,
+            voice_metrics,
+            websocket.query_params.get("session_id"),
+            session_limits,
         )
         await session.run()
 
@@ -93,4 +111,5 @@ def create_app(
 
 def default_app() -> FastAPI:
     """uvicorn --factory için: gerçek modeller, ortam değişkenlerinden ayarlar."""
+    configure_logging(os.environ.get("LOG_LEVEL", "INFO"))
     return create_app()
