@@ -1,0 +1,50 @@
+name: Konuşmacı doğrulama ölçümü
+
+# Ses izi modelinin eşit hata oranını (EER) LibriSpeech test-clean üzerinde ölçer ve eşik
+# seçimine dayanak olan çalışma noktalarını raporlar (ADR 0007).
+on:
+  workflow_dispatch:
+    inputs:
+      per_speaker:
+        description: Konuşmacı başına kayıt
+        default: "8"
+  push:
+    paths:
+      - "src/voice_agent/audio/speaker.py"
+      - "src/voice_agent/evaluation/speaker_bench.py"
+      - ".github/workflows/speaker-benchmark.yml"
+
+jobs:
+  speaker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: uv sync --frozen --extra audio
+      - name: Veri ve model önbelleği
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/librispeech
+            ~/.cache/huggingface
+          key: speaker-librispeech-test-clean-v1
+      - name: Ölçüm (torchaudio ile fbank karşılaştırması dahil)
+        run: |
+          lscpu | grep -E "^(Model name|CPU\(s\)):"
+          uv run --extra audio --with torch==2.5.1 --with torchaudio==2.5.1 \
+            --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match \
+            python -m voice_agent.evaluation.speaker_bench \
+            --per-speaker "${{ github.event.inputs.per_speaker || '8' }}" --out eval/reports/speaker \
+          || uv run --extra audio python -m voice_agent.evaluation.speaker_bench \
+            --per-speaker "${{ github.event.inputs.per_speaker || '8' }}" --out eval/reports/speaker
+          cat eval/reports/speaker/speaker.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Sonuçları sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: speaker-benchmark
+          path: eval/reports/speaker/
