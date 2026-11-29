@@ -242,6 +242,13 @@ class RuleBasedLLM:
                 if data["remaining_attempts"] <= 0:
                     return "Kimliğinizi doğrulayamadım. Sizi bir müşteri temsilcisine aktarıyorum."
                 return _identity_mismatch(request)
+            case ToolName.VERIFY_VOICE:
+                if data["verified"]:
+                    return (
+                        f"Teşekkürler {data['customer_name']}, sizi sesinizden tanıdım ve "
+                        "kimliğiniz doğrulandı. Size nasıl yardımcı olabilirim?"
+                    )
+                return "Teşekkürler. Doğum tarihinizi de söyler misiniz?"
             case ToolName.GET_BILL:
                 year, month = data["period"].split("-")
                 items = sorted(data["items"], key=lambda i: Decimal(i["amount"]), reverse=True)

@@ -22,6 +22,8 @@ class ToolName(StrEnum):
     CHANGE_PACKAGE = "change_package"
     CREATE_FAULT_TICKET = "create_fault_ticket"
     TRANSFER_TO_AGENT = "transfer_to_agent"
+    VERIFY_VOICE = "verify_voice"
+    ENROLL_VOICE = "enroll_voice"
 
 
 class StrictModel(BaseModel):
@@ -76,6 +78,24 @@ class TransferToAgentArgs(StrictModel):
     reason: str = Field(min_length=1, max_length=300)
 
 
+Embedding = list[float]
+
+
+class VerifyVoiceArgs(StrictModel):
+    """Söylenen numaranın sahibini ses iziyle doğrular. Yalnızca sistem çağırabilir."""
+
+    phone: str = Field(pattern=r"^05\d{9}$")
+    embedding: Embedding = Field(min_length=64, max_length=1024)
+    model: str = Field(min_length=1, max_length=100)
+
+
+class EnrollVoiceArgs(StrictModel):
+    """Müşterinin açık rızasıyla ses izini kaydeder. Yalnızca sistem çağırabilir."""
+
+    embedding: Embedding = Field(min_length=64, max_length=1024)
+    model: str = Field(min_length=1, max_length=100)
+
+
 TOOL_ARGS: dict[ToolName, type[StrictModel]] = {
     ToolName.VERIFY_IDENTITY: VerifyIdentityArgs,
     ToolName.GET_BILL: GetBillArgs,
@@ -84,6 +104,8 @@ TOOL_ARGS: dict[ToolName, type[StrictModel]] = {
     ToolName.CHANGE_PACKAGE: ChangePackageArgs,
     ToolName.CREATE_FAULT_TICKET: CreateFaultTicketArgs,
     ToolName.TRANSFER_TO_AGENT: TransferToAgentArgs,
+    ToolName.VERIFY_VOICE: VerifyVoiceArgs,
+    ToolName.ENROLL_VOICE: EnrollVoiceArgs,
 }
 
 
@@ -94,6 +116,12 @@ class IdentityResult(BaseModel):
     verified: bool
     customer_id: str | None = None
     customer_name: str | None = None
+
+
+class VoiceprintStatus(BaseModel):
+    enrolled: bool
+    model: str | None = None
+    consented_at: datetime | None = None
 
 
 class BillItem(BaseModel):

@@ -11,6 +11,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from voice_agent.audio.speaker import SpeakerEmbedder
 from voice_agent.audio.stt import STT
 from voice_agent.audio.tts import TTS
 from voice_agent.audio.vad import VAD, EndpointConfig
@@ -33,6 +34,7 @@ class Engine:
     crm_http: HTTPClient
     endpoint: EndpointConfig = field(default_factory=EndpointConfig)
     llm_factory: Callable[[], LLM] = RuleBasedLLM
+    speaker: SpeakerEmbedder | None = None  # yoksa sesle kimlik doğrulama kapalı
     # CTranslate2 ve ONNX modelleri aynı anda tek iş yapsın: CPU çekirdekleri paylaşılmasın.
     stt_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     tts_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -59,12 +61,19 @@ def engine_from_env() -> Engine:
     log.info("Konuşma sonu: %s, zaman damgasız STT: %s", endpoint, without_ts)
     stt = FasterWhisperSTT(stt_model, without_timestamps=without_ts)
     tts = PiperTTS(download_piper_voice(voice))
+    speaker: SpeakerEmbedder | None = None
+    if os.environ.get("SPEAKER_VERIFICATION", "1") != "0":
+        from voice_agent.audio.speaker import OnnxSpeakerEmbedder, download_speaker_model
+
+        speaker = OnnxSpeakerEmbedder(download_speaker_model())
+        log.info("Ses izi modeli: %s", speaker.name)
     return Engine(
         stt=stt,
         tts=tts,
         vad_factory=SileroVAD,
         crm_http=crm_http_from_env(),
         endpoint=endpoint,
+        speaker=speaker,
     )
 
 

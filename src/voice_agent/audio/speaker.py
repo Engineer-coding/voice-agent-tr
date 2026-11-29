@@ -33,6 +33,10 @@ _EPS = float(np.finfo(np.float32).eps)
 
 MIN_SPEECH_S = 1.0  # bundan kısa seste ses izi güvenilmez; doğrulama denenmez
 
+# Kabul eşiği (kosinüs). Sahte CRM `VOICE_THRESHOLD` ile aynı değeri kullanır; gerekçe ve ölçüm
+# ADR 0007 ve docs/benchmarks.md'de.
+VOICE_THRESHOLD = 0.5
+
 
 def _mel(freq: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
     return 1127.0 * np.log(1.0 + freq / 700.0)

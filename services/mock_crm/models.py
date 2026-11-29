@@ -74,3 +74,33 @@ class Ticket(StrictModel):
     description: str
     status: str
     created_at: datetime
+
+
+# --- Ses izi (Aşama 6) ---
+# Ses izi biyometrik veridir (KVKK özel nitelikli kişisel veri): yalnızca müşterinin açık rızasıyla
+# kaydedilir, ham ses değil yalnızca gömme vektörü saklanır ve CRM dışına çıkmaz.
+
+Embedding = list[float]
+
+
+class VoiceEnrollRequest(StrictModel):
+    embedding: Embedding = Field(min_length=64, max_length=1024)
+    model: str = Field(min_length=1, max_length=100)
+
+
+class VoiceprintStatus(StrictModel):
+    enrolled: bool
+    model: str | None = None
+    consented_at: datetime | None = None
+
+
+class VoiceVerifyRequest(StrictModel):
+    phone: str = Field(pattern=PHONE_PATTERN)
+    embedding: Embedding = Field(min_length=64, max_length=1024)
+    model: str = Field(min_length=1, max_length=100)
+
+
+class VoiceVerifyResponse(StrictModel):
+    verified: bool
+    customer_id: str | None = None
+    customer_name: str | None = None

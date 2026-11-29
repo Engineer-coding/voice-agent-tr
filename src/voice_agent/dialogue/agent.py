@@ -10,6 +10,8 @@ Her kullanıcı turu bir graf çalıştırmasıdır:
 - `tools`: izin listesi ve Pydantic doğrulamasından geçen çağrıyı yürütür.
 """
 
+import math
+from dataclasses import dataclass
 from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -27,7 +29,8 @@ from voice_agent.dialogue.models import (
     Phase,
     ToolCall,
 )
-from voice_agent.tools.crm_client import CRMClient
+from voice_agent.dialogue.rule_based import find_birth_date, find_phone
+from voice_agent.tools.crm_client import CRMClient, CRMError
 from voice_agent.tools.schemas import ToolName
 
 GREETING = (
@@ -36,6 +39,49 @@ GREETING = (
 )
 HANDOFF_REPLY = "Sizi bir müşteri temsilcisine aktarıyorum, lütfen hatta kalın."
 MAX_STEPS = 6
+
+# Ses izi (ADR 0007). Rıza metni KVKK aydınlatmasının kısa hâlidir: ne saklandığı ve silinebildiği.
+VOICE_CONSENT_QUESTION = (
+    "Bir sonraki aramanızda sizi sesinizden tanıyabilmemiz için ses izinizi kaydetmemize izin "
+    "verir misiniz? Ses kaydınız saklanmaz, yalnızca sesinizden çıkarılan bir ses izi saklanır "
+    "ve istediğiniz zaman silinir."
+)
+VOICE_ENROLLED_REPLY = (
+    "Ses iziniz kaydedildi. Bir sonraki aramanızda telefon numaranızı söylemeniz yeterli olacak. "
+    "Size nasıl yardımcı olabilirim?"
+)
+VOICE_DECLINED_REPLY = "Anlaşıldı, ses iziniz kaydedilmedi. Size nasıl yardımcı olabilirim?"
+VOICE_ENROLL_FAILED_REPLY = "Ses izinizi şu anda kaydedemedim. Size nasıl yardımcı olabilirim?"
+MIN_VERIFY_SPEECH_S = 1.5  # bundan kısa seste ses doğrulaması denenmez
+MIN_ENROLL_SPEECH_S = 3.0  # ses izi için gereken toplam konuşma
+
+
+@dataclass(frozen=True)
+class VoiceSample:
+    """Bir kullanıcı turunun ses izi. Ağ geçidi çıkarır; ham ses diyalog katmanına gelmez."""
+
+    embedding: list[float]
+    model: str
+    speech_s: float
+
+
+def average_voiceprint(samples: list[VoiceSample]) -> VoiceSample | None:
+    """Konuşma süresiyle ağırlıklı ortalama (aynı modelden), birim uzunlukta."""
+    if not samples:
+        return None
+    model = samples[-1].model
+    same = [v for v in samples if v.model == model]
+    total = [0.0] * len(same[0].embedding)
+    for sample in same:
+        for i, x in enumerate(sample.embedding):
+            total[i] += x * sample.speech_s
+    norm = math.sqrt(sum(x * x for x in total)) or 1.0
+    return VoiceSample(
+        embedding=[x / norm for x in total],
+        model=model,
+        speech_s=sum(v.speech_s for v in same),
+    )
+
 
 # Niyet değişikliğine izin verilen aşamalar (hepsi kimlik doğrulaması gerektirir).
 INTENT_SWITCH_PHASES = {
@@ -50,6 +96,7 @@ INTENT_SWITCH_PHASES = {
 class TurnState(TypedDict):
     conv: ConversationState
     cancel: CancelToken | None
+    voice: VoiceSample | None
     user_text: str
     decision: LLMDecision | None
     steps: int
@@ -62,6 +109,8 @@ class DialogueAgent:
         self.executor = ToolExecutor(crm)
         self.state = state or ConversationState()
         self._graph = self._build()
+        # Kimlik doğrulama turlarının ses izleri; yalnızca bellekte, oturum deposuna yazılmaz.
+        self._voice_samples: list[VoiceSample] = []
 
     # --- genel API ---
 
@@ -70,17 +119,34 @@ class DialogueAgent:
         self.state.messages.append(Message(role="assistant", content=GREETING))
         return GREETING
 
-    def handle(self, user_text: str, cancel: CancelToken | None = None) -> str:
+    def wants_voice(self) -> bool:
+        """Bu turun ses izi işe yarar mı (ağ geçidi gereksiz yere hesaplamasın)."""
+        return self.state.phase == Phase.AUTHENTICATION and not self.state.authenticated
+
+    def handle(
+        self, user_text: str, cancel: CancelToken | None = None, voice: VoiceSample | None = None
+    ) -> str:
         """Bir kullanıcı turunu işler. `cancel` iptal edilirse `TurnCancelled` fırlatır:
-        yanıt geçmişe eklenmez, iptal sonrası yeni LLM çağrısı veya araç çağrısı yapılmaz."""
+        yanıt geçmişe eklenmez, iptal sonrası yeni LLM çağrısı veya araç çağrısı yapılmaz.
+
+        `voice`: sesli turda müşterinin ses izi (yazılı turda yok)."""
         if self.state.phase == Phase.GREETING:
             self.greet()
         if self.state.phase == Phase.HANDOFF:
             return HANDOFF_REPLY
+        if self.state.voice_consent_pending:
+            consent_reply = self._consent(user_text)
+            if consent_reply is not None:
+                self.state.messages.append(Message(role="assistant", content=consent_reply))
+                return consent_reply
+        if voice is not None and self.wants_voice():
+            self._voice_samples.append(voice)
+        was_authenticated = self.state.authenticated
         result = self._graph.invoke(
             {
                 "conv": self.state,
                 "cancel": cancel,
+                "voice": voice,
                 "user_text": user_text,
                 "decision": None,
                 "steps": 0,
@@ -90,8 +156,55 @@ class DialogueAgent:
         if cancel is not None:
             cancel.raise_if_cancelled()
         reply = result["reply"] or HANDOFF_REPLY
+        if not was_authenticated and self._should_offer_enrollment():
+            reply = (
+                f"Teşekkürler {self.state.customer_name}, kimliğiniz doğrulandı. "
+                f"{VOICE_CONSENT_QUESTION}"
+            )
+            self.state.voice_consent_pending = True
         self.state.messages.append(Message(role="assistant", content=reply))
         return reply
+
+    # --- ses izi ---
+
+    def _should_offer_enrollment(self) -> bool:
+        """Doğum tarihiyle yeni doğrulandı, başka bir istek yok, yeterli ses var, ses izi yok."""
+        conv = self.state
+        if not (conv.authenticated and conv.auth_method == "birth_date"):
+            return False
+        if conv.phase != Phase.INTENT or conv.customer_id is None:
+            return False
+        voiceprint = average_voiceprint(self._voice_samples)
+        if voiceprint is None or voiceprint.speech_s < MIN_ENROLL_SPEECH_S:
+            return False
+        try:
+            return not self.executor.crm.voiceprint_status(conv.customer_id).enrolled
+        except CRMError:
+            return False
+
+    def _consent(self, user_text: str) -> str | None:
+        """Rıza yanıtını KOD yorumlar. Evet/hayır değilse rıza yok sayılır, tur normal işlenir."""
+        conv = self.state
+        conv.voice_consent_pending = False
+        answer = parse_confirmation(user_text)
+        if answer is None:
+            return None
+        conv.messages.append(Message(role="user", content=user_text))
+        voiceprint = average_voiceprint(self._voice_samples)
+        self._voice_samples.clear()
+        if answer == "no" or voiceprint is None:
+            return VOICE_DECLINED_REPLY
+        conv.voice_consent = True
+        result = self.executor.execute(
+            conv,
+            ToolCall(
+                name=ToolName.ENROLL_VOICE,
+                arguments={"embedding": voiceprint.embedding, "model": voiceprint.model},
+            ),
+            initiator="system",
+        )
+        conv.voice_consent = False
+        return VOICE_ENROLL_FAILED_REPLY if result.is_error else VOICE_ENROLLED_REPLY
 
     @property
     def finished(self) -> bool:
@@ -115,6 +228,7 @@ class DialogueAgent:
     def _ingest(self, state: TurnState) -> dict[str, object]:
         conv = state["conv"]
         conv.messages.append(Message(role="user", content=state["user_text"]))
+        self._try_voice(conv, state["user_text"], state["voice"])
         if conv.phase == Phase.CONFIRMATION and conv.pending_package_id:
             answer = parse_confirmation(state["user_text"])
             if answer == "yes":
@@ -132,6 +246,28 @@ class DialogueAgent:
                 conv.package_change_confirmed = False
                 conv.phase = Phase.PACKAGE_CHANGE
         return {}
+
+    def _try_voice(self, conv: ConversationState, text: str, voice: VoiceSample | None) -> None:
+        """Müşteri yalnızca numarasını söylediyse ses iziyle doğrulamayı dener (KOD karar verir).
+
+        Doğum tarihi de söylendiyse normal doğrulama yapılır. Görüşme başına tek deneme; başarısız
+        olursa LLM doğum tarihini ister.
+        """
+        if voice is None or voice.speech_s < MIN_VERIFY_SPEECH_S:
+            return
+        if conv.phase != Phase.AUTHENTICATION or conv.authenticated or conv.voice_attempted:
+            return
+        phone = find_phone(text)
+        if phone is None or find_birth_date(text) is not None:
+            return
+        self.executor.execute(
+            conv,
+            ToolCall(
+                name=ToolName.VERIFY_VOICE,
+                arguments={"phone": phone, "embedding": voice.embedding, "model": voice.model},
+            ),
+            initiator="system",
+        )
 
     @staticmethod
     def _check(state: TurnState) -> None:

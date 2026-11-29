@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from voice_agent.audio.speaker import (
+    VOICE_THRESHOLD,
     FloatArray,
     OnnxSpeakerEmbedder,
     cosine,
@@ -77,6 +78,14 @@ def operating_points(targets: np.ndarray, impostors: np.ndarray) -> list[Operati
         threshold, frr = at_far(targets, impostors, far)
         actual = float(np.mean(impostors >= threshold))
         points.append(OperatingPoint(name, threshold, actual, frr))
+    points.append(
+        OperatingPoint(
+            "seçilen eşik",
+            VOICE_THRESHOLD,
+            float(np.mean(impostors >= VOICE_THRESHOLD)),
+            float(np.mean(targets < VOICE_THRESHOLD)),
+        )
+    )
     return points
 
 
@@ -195,15 +204,17 @@ def to_markdown(results: list[ConditionResult], speakers: int, parity: float | N
         "birleşimi (2 kayıt) ya da ilk kaydın ilk 5 sn'si. Skor: kosinüs benzerliği.",
         "",
         "| Ses izi / test sesi | Hedef | Sahtekâr | EER | EER eşiği | Eşik (FAR %1) | FRR (FAR %1) "
-        "| Eşik (FAR %0,1) | FRR (FAR %0,1) | Gömme p50 (ms) |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Eşik (FAR %0,1) | FRR (FAR %0,1) "
+        f"| FAR ({VOICE_THRESHOLD:g}) | FRR ({VOICE_THRESHOLD:g}) | Gömme p50 (ms) |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in results:
-        p1, p01 = r.points
+        p1, p01, chosen = r.points
         lines.append(
             f"| {r.condition} | {r.target_trials} | {r.impostor_trials} | {r.eer:.2%} "
             f"| {r.eer_threshold:.3f} | {p1.threshold:.3f} | {p1.frr:.2%} "
-            f"| {p01.threshold:.3f} | {p01.frr:.2%} | {r.embed_ms_p50:.0f} |"
+            f"| {p01.threshold:.3f} | {p01.frr:.2%} | {chosen.far:.2%} | {chosen.frr:.2%} "
+            f"| {r.embed_ms_p50:.0f} |"
         )
     if parity is not None:
         lines += ["", f"fbank, torchaudio Kaldi uygulamasıyla en büyük fark: {parity:.2e}"]

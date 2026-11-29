@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
-from mock_crm.models import Bill, BillItem, Customer, Package, Ticket
+from mock_crm.models import Bill, BillItem, Customer, Package, Ticket, VoiceprintStatus
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS packages (
@@ -31,6 +31,12 @@ CREATE TABLE IF NOT EXISTS bills (
     period TEXT NOT NULL,
     items TEXT NOT NULL,
     PRIMARY KEY (customer_id, period)
+);
+CREATE TABLE IF NOT EXISTS voiceprints (
+    customer_id TEXT PRIMARY KEY REFERENCES customers(id),
+    embedding TEXT NOT NULL,
+    model TEXT NOT NULL,
+    consented_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tickets (
     id TEXT PRIMARY KEY,
@@ -149,6 +155,32 @@ class CRMRepository:
             items=items,
         )
 
+    def find_customer_by_phone(self, phone: str) -> Customer | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM customers WHERE phone = ?", (phone,)).fetchone()
+        return _customer(row) if row else None
+
+    def get_voiceprint(self, customer_id: str) -> tuple[list[float], str] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT embedding, model FROM voiceprints WHERE customer_id = ?", (customer_id,)
+            ).fetchone()
+        return (json.loads(row["embedding"]), row["model"]) if row else None
+
+    def voiceprint_status(self, customer_id: str) -> VoiceprintStatus:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT model, consented_at FROM voiceprints WHERE customer_id = ?",
+                (customer_id,),
+            ).fetchone()
+        if row is None:
+            return VoiceprintStatus(enrolled=False)
+        return VoiceprintStatus(
+            enrolled=True,
+            model=row["model"],
+            consented_at=datetime.fromisoformat(row["consented_at"]),
+        )
+
     def list_tickets(self, customer_id: str) -> list[Ticket]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -163,6 +195,20 @@ class CRMRepository:
             conn.execute(
                 "UPDATE customers SET package_id = ? WHERE id = ?", (package_id, customer_id)
             )
+
+    def set_voiceprint(self, customer_id: str, embedding: list[float], model: str) -> datetime:
+        consented_at = datetime.now(UTC)
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO voiceprints VALUES (?, ?, ?, ?)",
+                (customer_id, json.dumps(embedding), model, consented_at.isoformat()),
+            )
+        return consented_at
+
+    def delete_voiceprint(self, customer_id: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM voiceprints WHERE customer_id = ?", (customer_id,))
+        return cursor.rowcount > 0
 
     def create_ticket(self, customer_id: str, category: str, description: str) -> Ticket:
         with self._connect() as conn:
