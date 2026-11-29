@@ -220,7 +220,14 @@ def run_demo(
     )
     n = bot_count()
     say("bill")
-    replies.append(wait_reply(n))
+    reply = wait_reply(n)
+    replies.append(reply)
+    if "TL" not in reply:  # STT isteği yanlış duyduysa fatura yazarak istenir
+        wait_listening()
+        page.fill("#text", "Faturamı öğrenmek istiyorum")
+        n = bot_count()
+        page.click("#send")
+        replies.append(wait_reply(n))
     page.wait_for_function(
         "document.getElementById('status').textContent === 'Asistan konuşuyor'", timeout=30_000
     )
@@ -262,10 +269,10 @@ def run_demo(
     page.wait_for_timeout(2500)
     caption(
         "4. Gözlemlenebilirlik: Grafana",
-        "Adım bazında gecikme (VAD, STT, LLM, TTS), araya girme tepkisi, araç çağrıları, "
-        "engellenen çağrılar ve oran sınırları.",
+        "Adım bazında gecikme (VAD, STT, LLM, TTS), araya girme tepkisi ve araç çağrıları. "
+        "Kayıtta aynı 4 vCPU ekranı da kodladığı için gecikme yüksek; ölçüm: docs/benchmarks.md.",
     )
-    page.wait_for_timeout(9000)
+    page.wait_for_timeout(8000)
     traces = _get_json(
         f"{jaeger}/api/traces?service=voice-agent-gateway&operation=voice.turn&limit=20"
     )["data"]
@@ -277,7 +284,7 @@ def run_demo(
         "Her tur bir OpenTelemetry izi: STT, diyalog, LLM kararları, araç çağrıları ve TTS. "
         "İzlerdeki metinler maskelidir; Langfuse'a da gönderilebilir.",
     )
-    page.wait_for_timeout(9000)
+    page.wait_for_timeout(8000)
     caption(
         "github.com/Engineer-coding/voice-agent-tr",
         "Yeni bir makinede docker compose up ile 92 sn'de çalışır. Kararlar: docs/adr.",

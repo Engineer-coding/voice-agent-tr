@@ -50,6 +50,9 @@ def test_voice_turn_trace_has_steps_and_no_pii(
     finished = spans.get_finished_spans()
     turns = _by_name(finished, "voice.turn")
     assert [t.attributes["source"] for t in turns] == ["voice", "text"]  # type: ignore[index]
+    # Her tur kendi izidir; WebSocket bağlantısının (FastAPI) izine gömülmez, ona bağlanır.
+    assert all(t.parent is None for t in turns)
+    assert turns[0].context.trace_id != turns[1].context.trace_id
     voice_turn = turns[0]
     for name in ("stt", "dialogue", "tts"):
         child = _by_name(finished, name)[0]
