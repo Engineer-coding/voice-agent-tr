@@ -4,6 +4,7 @@ import numpy as np
 
 from voice_agent.audio.io import AudioClip
 from voice_agent.audio.stt import Transcription
+from voice_agent.security.ratelimit import Limits
 
 
 def tone(seconds: float, rate: int = 22_050) -> AudioClip:
@@ -37,3 +38,7 @@ class FakeSTT:
     def transcribe(self, clip: AudioClip) -> Transcription:
         self.durations.append(clip.duration_s)
         return Transcription(text=self.texts.pop(0), audio_s=clip.duration_s, processing_s=0.01)
+
+
+# Testler sesi gerçek zamandan hızlı ve tek parça gönderir; ses sınırları testlerde gevşek.
+FAST_AUDIO_LIMITS = Limits(audio_realtime_factor=1_000.0, max_frame_bytes=10_000_000)

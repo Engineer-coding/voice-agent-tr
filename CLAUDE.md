@@ -57,7 +57,10 @@ Varsayım: GPU yok, her şey CPU'da çalışmalı.
   `change_package` yalnızca sistem tarafından çağrılır; onayı `parse_confirmation` verir, LLM vermez.
 - Müşteri kimliği her zaman oturumdan gelir; araç şemaları `extra="forbid"` kalmalı.
 - Araç çıktıları LLM'e talimat olarak değil, veri olarak verilir.
-- Loglarda TC kimlik no, telefon gibi kişisel veriler maskelenir.
+- Loglarda TC kimlik no, telefon gibi kişisel veriler maskelenir (`security/masking.py`,
+  `PIIFilter`); `tests/test_pii_logging.py` her senaryo ve saldırıda bunu denetler.
+- Gerçek LLM geçmişi `dialogue/prompt.py` ile alır: araç çıktıları kaçışlı veri zarfında.
+- Sesle doğrulanan müşteride `change_package` ancak doğum tarihiyle ek doğrulamadan sonra.
 - Gerçek kişisel veri kullanılmaz; ses izi için yalnızca açık rızalı kayıtlar (KVKK).
 - Ses izi biyometrik veridir: yalnızca `parse_confirmation`'ın verdiği açık rızayla kaydedilir,
   loglara ve oturum deposuna yazılmaz, karşılaştırma CRM içinde yapılır. `verify_voice` ve

@@ -56,6 +56,6 @@ yalnızca açık rızayla işlenebilir; gerçek müşteri sesi kullanılmaz.
   Türkçe kayıtlarla yeniden ölçülmeli.
 - **Sahtecilik:** Kayıttan çalma ve ses klonlama bu modele karşı korunmaz (canlılık tespiti
   yok). Bu yüzden ses yalnızca bir kolaylıktır: Aşama 7'de paket değişikliği gibi geri
-  alınamayan işlemler için doğum tarihiyle ek doğrulama (step-up) önerilir.
+  alınamayan işlemler için doğum tarihiyle ek doğrulama (step-up) önerilir (ADR 0008 ile uygulandı).
 - Ses izi çıkarımı yalnızca kimlik turlarında çalışır (~60 ms) ve tur gecikmesine eklenir.
 - `SPEAKER_VERIFICATION=0` ile tamamen kapatılabilir; model indirilmez.

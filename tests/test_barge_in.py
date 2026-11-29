@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
 
-from tests.fakes import FakeSTT, FakeTTS, tone
+from tests.fakes import FAST_AUDIO_LIMITS, FakeSTT, FakeTTS, tone
 from tests.test_cancel import SlowStreamingLLM
 from voice_agent.audio.io import float_to_pcm16
 from voice_agent.audio.vad import SAMPLE_RATE, EnergyVAD
@@ -51,6 +51,7 @@ class Harness:
             store=self.store,
             load_in_background=False,
             client_dir=None,
+            limits=FAST_AUDIO_LIMITS,
         )
 
 

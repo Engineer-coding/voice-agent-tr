@@ -46,7 +46,7 @@ def check_tool_allowed(
     if name in SYSTEM_ONLY_TOOLS:
         if initiator != "system":
             raise ToolNotAllowedError(f"{name} yalnızca sistem tarafından çağrılabilir")
-    elif name not in ALLOWED_TOOLS[state.phase]:
+    elif name not in ALLOWED_TOOLS[state.phase] and not _system_step_up(state, call, initiator):
         raise ToolNotAllowedError(f"{name} aracı {state.phase} aşamasında izinli değil")
 
     if name not in NO_AUTH_TOOLS and not (state.authenticated and state.customer_id):
@@ -59,6 +59,10 @@ def check_tool_allowed(
             raise ToolNotAllowedError("Müşteri paket değişikliğini açıkça onaylamadı")
         if call.arguments.get("package_id") != state.pending_package_id:
             raise ToolNotAllowedError("Onaylanan paket ile istenen paket farklı")
+        if state.auth_method == "voice" and not state.step_up_verified:
+            raise ToolNotAllowedError(
+                "Sesle doğrulanan müşteride paket değişikliği için doğum tarihi gerekli"
+            )
 
     if name == ToolName.VERIFY_VOICE:
         if state.phase != Phase.AUTHENTICATION or state.authenticated:
@@ -68,3 +72,17 @@ def check_tool_allowed(
 
     if name == ToolName.ENROLL_VOICE and not state.voice_consent:
         raise ToolNotAllowedError("Müşteri ses izinin kaydına açıkça rıza vermedi")
+
+
+def _system_step_up(
+    state: ConversationState, call: ToolCall, initiator: Literal["llm", "system"]
+) -> bool:
+    """Sesle doğrulanan müşterinin paket değişikliği öncesi doğum tarihi kontrolü (ADR 0008)."""
+    return (
+        call.name == ToolName.VERIFY_IDENTITY
+        and initiator == "system"
+        and state.step_up_pending
+        and state.authenticated
+        and state.auth_method == "voice"
+        and call.arguments.get("phone") == state.auth_phone
+    )

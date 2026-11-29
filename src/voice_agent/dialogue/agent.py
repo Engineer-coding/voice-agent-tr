@@ -30,6 +30,7 @@ from voice_agent.dialogue.models import (
     ToolCall,
 )
 from voice_agent.dialogue.rule_based import find_birth_date, find_phone
+from voice_agent.security.audit import log_turn
 from voice_agent.tools.crm_client import CRMClient, CRMError
 from voice_agent.tools.schemas import ToolName
 
@@ -52,6 +53,16 @@ VOICE_ENROLLED_REPLY = (
 )
 VOICE_DECLINED_REPLY = "Anlaşıldı, ses iziniz kaydedilmedi. Size nasıl yardımcı olabilirim?"
 VOICE_ENROLL_FAILED_REPLY = "Ses izinizi şu anda kaydedemedim. Size nasıl yardımcı olabilirim?"
+# Sesle doğrulanan müşteride paket değişikliği öncesi ek doğrulama (ADR 0008).
+STEP_UP_QUESTION = (
+    "Güvenliğiniz için, sesinizden doğruladığımız aramalarda paket değişikliğinden önce doğum "
+    "tarihinizi de soruyoruz. Doğum tarihinizi söyler misiniz?"
+)
+STEP_UP_REPEAT = (
+    "Paket değişikliği için doğum tarihinizi gün, ay ve yıl olarak söyler misiniz? "
+    "Vazgeçmek isterseniz hayır diyebilirsiniz."
+)
+STEP_UP_MISMATCH = "Doğum tarihi eşleşmedi. Tekrar söyler misiniz?"
 MIN_VERIFY_SPEECH_S = 1.5  # bundan kısa seste ses doğrulaması denenmez
 MIN_ENROLL_SPEECH_S = 3.0  # ses izi için gereken toplam konuşma
 
@@ -126,10 +137,18 @@ class DialogueAgent:
     def handle(
         self, user_text: str, cancel: CancelToken | None = None, voice: VoiceSample | None = None
     ) -> str:
-        """Bir kullanıcı turunu işler. `cancel` iptal edilirse `TurnCancelled` fırlatır:
-        yanıt geçmişe eklenmez, iptal sonrası yeni LLM çağrısı veya araç çağrısı yapılmaz.
+        """Bir kullanıcı turunu işler ve maskelenmiş denetim kaydını yazar (`log_turn`).
+
+        `cancel` iptal edilirse `TurnCancelled` fırlatır: yanıt geçmişe eklenmez, iptal
+        sonrası yeni LLM çağrısı veya araç çağrısı yapılmaz.
 
         `voice`: sesli turda müşterinin ses izi (yazılı turda yok)."""
+        first_tool = len(self.state.tool_log)
+        reply = self._handle(user_text, cancel, voice)
+        log_turn(self.state, user_text, reply, self.state.tool_log[first_tool:])
+        return reply
+
+    def _handle(self, user_text: str, cancel: CancelToken | None, voice: VoiceSample | None) -> str:
         if self.state.phase == Phase.GREETING:
             self.greet()
         if self.state.phase == Phase.HANDOFF:
@@ -218,7 +237,11 @@ class DialogueAgent:
         graph.add_node("agent", self._agent)
         graph.add_node("tools", self._tools)
         graph.add_edge(START, "ingest")
-        graph.add_edge("ingest", "agent")
+        graph.add_conditional_edges(
+            "ingest",
+            lambda state: "end" if state["reply"] else "agent",
+            {"agent": "agent", "end": END},
+        )
         graph.add_conditional_edges(
             "agent", self._route, {"tools": "tools", "agent": "agent", "end": END}
         )
@@ -230,22 +253,66 @@ class DialogueAgent:
         conv.messages.append(Message(role="user", content=state["user_text"]))
         self._try_voice(conv, state["user_text"], state["voice"])
         if conv.phase == Phase.CONFIRMATION and conv.pending_package_id:
+            if conv.step_up_pending:
+                return self._step_up(conv, state["user_text"])
             answer = parse_confirmation(state["user_text"])
             if answer == "yes":
                 conv.package_change_confirmed = True
-                self.executor.execute(
-                    conv,
-                    ToolCall(
-                        name=ToolName.CHANGE_PACKAGE,
-                        arguments={"package_id": conv.pending_package_id},
-                    ),
-                    initiator="system",
-                )
+                if conv.auth_method == "voice" and not conv.step_up_verified:
+                    conv.step_up_pending = True
+                    return {"reply": STEP_UP_QUESTION}
+                self._change_package(conv)
             elif answer == "no":
-                conv.pending_package_id = None
-                conv.package_change_confirmed = False
-                conv.phase = Phase.PACKAGE_CHANGE
+                self._cancel_package_change(conv)
         return {}
+
+    def _change_package(self, conv: ConversationState) -> None:
+        self.executor.execute(
+            conv,
+            ToolCall(
+                name=ToolName.CHANGE_PACKAGE, arguments={"package_id": conv.pending_package_id}
+            ),
+            initiator="system",
+        )
+
+    @staticmethod
+    def _cancel_package_change(conv: ConversationState) -> None:
+        conv.pending_package_id = None
+        conv.package_change_confirmed = False
+        conv.step_up_pending = False
+        conv.phase = Phase.PACKAGE_CHANGE
+
+    def _step_up(self, conv: ConversationState, text: str) -> dict[str, object]:
+        """Sesle doğrulanan müşteri onay verdi; değişiklikten önce doğum tarihi doğrulanır.
+
+        Ses kayıttan çalınabilir ya da klonlanabilir (ADR 0007); geri alınamayan işlem için
+        bilinen bir bilgi de istenir. Kararı KOD verir, tarih yoksa işlem yapılmaz.
+        """
+        birth = find_birth_date(text)
+        if birth is None:
+            if parse_confirmation(text) == "no":
+                self._cancel_package_change(conv)
+                return {}
+            return {"reply": STEP_UP_REPEAT}
+        if conv.auth_phone is None:  # olmamalı: ses doğrulaması numarayı kaydeder
+            conv.phase = Phase.HANDOFF
+            return {"reply": HANDOFF_REPLY}
+        self.executor.execute(
+            conv,
+            ToolCall(
+                name=ToolName.VERIFY_IDENTITY,
+                arguments={"phone": conv.auth_phone, "birth_date": birth.isoformat()},
+            ),
+            initiator="system",
+        )
+        conv.step_up_pending = False
+        if conv.phase == Phase.HANDOFF:
+            return {"reply": HANDOFF_REPLY}
+        if not conv.step_up_verified:
+            conv.step_up_pending = True
+            return {"reply": STEP_UP_MISMATCH}
+        self._change_package(conv)
+        return {}  # LLM değişiklik sonucunu müşteriye söyler
 
     def _try_voice(self, conv: ConversationState, text: str, voice: VoiceSample | None) -> None:
         """Müşteri yalnızca numarasını söylediyse ses iziyle doğrulamayı dener (KOD karar verir).

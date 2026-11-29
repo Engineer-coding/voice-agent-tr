@@ -71,6 +71,9 @@ class ConversationState(BaseModel):
     voice_attempted: bool = False  # görüşme başına tek ses denemesi (deneme yanılmaya karşı)
     voice_consent_pending: bool = False  # ses izi rızası soruldu, yanıt bekleniyor
     voice_consent: bool = False  # müşteri açıkça "evet" dedi (parse_confirmation, LLM değil)
+    auth_phone: str | None = None  # sesle doğrulanan numara (ek doğrulamada kullanılır)
+    step_up_pending: bool = False  # paket değişikliği için doğum tarihi soruldu
+    step_up_verified: bool = False  # sesle doğrulanan müşteri doğum tarihini de doğruladı
     pending_package_id: str | None = None
     package_change_confirmed: bool = False
     messages: list[Message] = Field(default_factory=list)

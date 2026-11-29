@@ -2,7 +2,8 @@
 
 import math
 import os
-from datetime import date, timedelta
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -37,8 +38,26 @@ def cosine(a: list[float], b: list[float]) -> float:
     return dot / norm if norm else 0.0
 
 
-def create_app(repo: CRMRepository, voice_threshold: float = DEFAULT_VOICE_THRESHOLD) -> FastAPI:
+# Numara başına başarısız kimlik denemesi sınırı (ADR 0008). Görüşme başına 3 hak vardır; bu
+# sınır yeniden bağlanarak doğum tarihi denemeyi (kaba kuvvet) durdurur.
+DEFAULT_MAX_AUTH_FAILURES = 5
+DEFAULT_LOCKOUT = timedelta(minutes=15)
+LOCKED_DETAIL = "Çok fazla başarısız kimlik doğrulama denemesi, daha sonra tekrar deneyin"
+
+
+def create_app(
+    repo: CRMRepository,
+    voice_threshold: float = DEFAULT_VOICE_THRESHOLD,
+    max_auth_failures: int = DEFAULT_MAX_AUTH_FAILURES,
+    lockout: timedelta = DEFAULT_LOCKOUT,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> FastAPI:
     app = FastAPI(title="mock-crm")
+
+    def _check_lockout(phone: str) -> None:
+        """Numara kilitliyse 429. Numaranın kayıtlı olup olmaması sonucu değiştirmez."""
+        if repo.count_auth_failures(phone, clock() - lockout) >= max_auth_failures:
+            raise HTTPException(status_code=429, detail=LOCKED_DETAIL)
 
     def _customer_or_404(customer_id: str) -> Customer:
         customer = repo.get_customer(customer_id)
@@ -52,9 +71,12 @@ def create_app(repo: CRMRepository, voice_threshold: float = DEFAULT_VOICE_THRES
 
     @app.post("/identity/verify")
     def verify_identity(request: IdentityRequest) -> IdentityResponse:
+        _check_lockout(request.phone)
         customer = repo.find_customer(request.phone, request.birth_date)
         if customer is None:
+            repo.record_auth_failure(request.phone, clock())
             return IdentityResponse(verified=False)
+        repo.clear_auth_failures(request.phone)
         return IdentityResponse(verified=True, customer_id=customer.id, customer_name=customer.name)
 
     @app.post("/identity/verify-voice")
@@ -62,7 +84,10 @@ def create_app(repo: CRMRepository, voice_threshold: float = DEFAULT_VOICE_THRES
         """Ses izini CRM içinde karşılaştırır; kayıtlı ses izi istemciye hiç dönmez.
 
         Müşteri yoksa, ses izi yoksa ya da model farklıysa yanıt aynıdır (bilgi sızdırmaz).
+        Kayıtlı bir ses iziyle eşleşmeyen ses başarısız deneme sayılır (farklı kayıtlarla
+        deneme yanılmaya karşı); ses izi olmayan müşterinin her aramada denenen sesi sayılmaz.
         """
+        _check_lockout(request.phone)
         customer = repo.find_customer_by_phone(request.phone)
         stored = repo.get_voiceprint(customer.id) if customer else None
         if customer is None or stored is None:
@@ -71,6 +96,7 @@ def create_app(repo: CRMRepository, voice_threshold: float = DEFAULT_VOICE_THRES
         if model != request.model or len(embedding) != len(request.embedding):
             return VoiceVerifyResponse(verified=False)
         if cosine(embedding, request.embedding) < voice_threshold:
+            repo.record_auth_failure(request.phone, clock())
             return VoiceVerifyResponse(verified=False)
         return VoiceVerifyResponse(
             verified=True, customer_id=customer.id, customer_name=customer.name

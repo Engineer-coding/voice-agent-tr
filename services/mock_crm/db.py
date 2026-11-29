@@ -38,6 +38,11 @@ CREATE TABLE IF NOT EXISTS voiceprints (
     model TEXT NOT NULL,
     consented_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS auth_failures (
+    phone TEXT NOT NULL,
+    at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS auth_failures_phone ON auth_failures(phone, at);
 CREATE TABLE IF NOT EXISTS tickets (
     id TEXT PRIMARY KEY,
     customer_id TEXT NOT NULL REFERENCES customers(id),
@@ -180,6 +185,22 @@ class CRMRepository:
             model=row["model"],
             consented_at=datetime.fromisoformat(row["consented_at"]),
         )
+
+    def count_auth_failures(self, phone: str, since: datetime) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM auth_failures WHERE phone = ? AND at >= ?",
+                (phone, since.isoformat()),
+            ).fetchone()
+        return int(row[0])
+
+    def record_auth_failure(self, phone: str, at: datetime) -> None:
+        with self._connect() as conn:
+            conn.execute("INSERT INTO auth_failures VALUES (?, ?)", (phone, at.isoformat()))
+
+    def clear_auth_failures(self, phone: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM auth_failures WHERE phone = ?", (phone,))
 
     def list_tickets(self, customer_id: str) -> list[Ticket]:
         with self._connect() as conn:

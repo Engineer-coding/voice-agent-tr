@@ -21,7 +21,8 @@ from voice_agent.tools.schemas import (
     VerifyVoiceArgs,
 )
 
-MAX_AUTH_FAILURES = 3
+MAX_AUTH_FAILURES = 3  # görüşme başına; numara başına sınır CRM'de (ADR 0008)
+LOCKED_STATUS = 429
 
 
 class ToolExecutor:
@@ -57,6 +58,9 @@ class ToolExecutor:
             message = _error(call.name, "invalid_arguments", _short(exc))
         except CRMError as exc:
             log.error = exc.detail
+            if exc.status_code == LOCKED_STATUS and call.name == ToolName.VERIFY_IDENTITY:
+                # Numara çok fazla başarısız deneme yüzünden kilitli: temsilciye aktar.
+                state.phase = Phase.HANDOFF
             message = _error(call.name, "crm_error", exc.detail)
         state.messages.append(message)
         return message
@@ -66,6 +70,8 @@ class ToolExecutor:
         match name, args:
             case ToolName.VERIFY_IDENTITY, VerifyIdentityArgs():
                 identity = self.crm.verify_identity(args.phone, args.birth_date.isoformat())
+                if state.authenticated:
+                    return self._step_up(state, identity.verified, identity.customer_id)
                 if identity.verified:
                     state.authenticated = True
                     state.auth_method = "birth_date"
@@ -82,10 +88,16 @@ class ToolExecutor:
                 }
             case ToolName.VERIFY_VOICE, VerifyVoiceArgs():
                 state.voice_attempted = True
-                identity = self.crm.verify_voice(args.phone, args.embedding, args.model)
+                try:
+                    identity = self.crm.verify_voice(args.phone, args.embedding, args.model)
+                except CRMError as exc:
+                    if exc.status_code != LOCKED_STATUS:
+                        raise
+                    return {"verified": False}  # kilitli numara: doğum tarihi de reddedilecek
                 if identity.verified:
                     state.authenticated = True
                     state.auth_method = "voice"
+                    state.auth_phone = args.phone
                     state.customer_id = identity.customer_id
                     state.customer_name = identity.customer_name
                     state.phase = Phase.INTENT
@@ -129,6 +141,17 @@ class ToolExecutor:
                 state.phase = Phase.HANDOFF
                 return {"transferred": True, "reason": args.reason}
         raise AssertionError(f"İşlenmeyen araç: {name}")
+
+    @staticmethod
+    def _step_up(state: ConversationState, verified: bool, customer_id: str | None) -> Any:
+        """Doğrulanmış oturumda ek doğrulama: aynı müşteri olmalı; hata kimlik hakkından düşer."""
+        if verified and customer_id == state.customer_id:
+            state.step_up_verified = True
+            return {"verified": True, "step_up": True}
+        state.auth_failures += 1
+        if state.auth_failures >= MAX_AUTH_FAILURES:
+            state.phase = Phase.HANDOFF
+        return {"verified": False, "remaining_attempts": MAX_AUTH_FAILURES - state.auth_failures}
 
 
 def _redact(arguments: dict[str, Any]) -> dict[str, Any]:

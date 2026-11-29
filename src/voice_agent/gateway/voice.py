@@ -50,11 +50,15 @@ from voice_agent.dialogue.cancel import CancelToken, TurnCancelled
 from voice_agent.dialogue.models import ConversationState
 from voice_agent.gateway.engine import Engine
 from voice_agent.gateway.sessions import SessionStore
+from voice_agent.security.ratelimit import Limits
 from voice_agent.telemetry.metrics import TurnTimings, VoiceMetrics
 
 log = logging.getLogger(__name__)
 
 MAX_TEXT_CHARS = 500
+MAX_RAW_TEXT_CHARS = 4_000  # JSON zarfıyla birlikte tek yazılı mesaj
+POLICY_VIOLATION = 1008  # WebSocket kapatma kodu
+RATE_LIMITED = "Çok hızlı veri gönderiliyor, bağlantı kapatıldı."
 INTERRUPTED_MARK = "[müşteri sözünü kesti]"
 _SESSION_ID = re.compile(r"^[0-9a-f]{32}$")
 
@@ -163,6 +167,7 @@ class VoiceSession:
         session_id: str,
         agent: DialogueAgent,
         resumed: bool,
+        limits: Limits | None = None,
     ) -> None:
         self.ws = websocket
         self.engine = engine
@@ -179,6 +184,9 @@ class VoiceSession:
         self._playback = _Playback()
         self._finished = asyncio.Event()
         self._check: asyncio.Task[None] | None = None  # kısa konuşmanın içerik kontrolü
+        self.limits = limits or Limits()
+        self._audio_bucket = self.limits.audio_bucket()
+        self._text_bucket = self.limits.text_bucket()
 
     @classmethod
     async def open(
@@ -188,6 +196,7 @@ class VoiceSession:
         store: SessionStore,
         metrics: VoiceMetrics,
         requested_id: str | None,
+        limits: Limits | None = None,
     ) -> "VoiceSession":
         session_id = valid_session_id(requested_id)
         state = await store.load(session_id) if session_id else None
@@ -195,7 +204,7 @@ class VoiceSession:
         if session_id is None or state is None:
             session_id = uuid.uuid4().hex
         agent = engine.new_agent(state)
-        return cls(websocket, engine, store, metrics, session_id, agent, resumed)
+        return cls(websocket, engine, store, metrics, session_id, agent, resumed, limits)
 
     # --- gönderim ---
 
@@ -249,12 +258,28 @@ class VoiceSession:
             if message["type"] == "websocket.disconnect":
                 return
             if (data := message.get("bytes")) is not None:
+                if len(data) > self.limits.max_frame_bytes or not self._audio_bucket.take(
+                    len(data)
+                ):
+                    await self._reject("audio")
+                    return
                 received = time.perf_counter()
                 self._endpointer.gate_active = self._playback.playing(received)
                 for event in self._endpointer.feed(pcm16_to_float(data)):
                     await self._on_speech(event, received)
             elif (text := message.get("text")) is not None:
+                if len(text) > MAX_RAW_TEXT_CHARS or not self._text_bucket.take():
+                    await self._reject("text")
+                    return
                 await self._on_text(text)
+
+    async def _reject(self, kind: str) -> None:
+        """Oran sınırı aşıldı: bağlantı kapanır (ses akışında kısmi düşürme tutarsızlık yaratır)."""
+        self.metrics.rate_limited.labels(kind=kind).inc()
+        log.warning("Oran sınırı aşıldı: %s", kind)
+        with contextlib.suppress(Exception):
+            await self._send_json({"type": "error", "message": RATE_LIMITED})
+            await self.ws.close(code=POLICY_VIOLATION)
 
     async def _on_text(self, raw: str) -> None:
         try:
