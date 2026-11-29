@@ -22,6 +22,7 @@ on:
     paths:
       - "src/voice_agent/gateway/**"
       - "src/voice_agent/audio/**"
+      - "!src/voice_agent/audio/speaker.py"
       - "src/voice_agent/telemetry/**"
       - "src/voice_agent/evaluation/realtime_bench.py"
       - "src/voice_agent/evaluation/barge_in_bench.py"

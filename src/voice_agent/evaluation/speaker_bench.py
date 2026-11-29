@@ -4,10 +4,11 @@ Veri: LibriSpeech test-clean (40 konuşmacı, açık lisans, OpenSLR). Türkçe,
 açık erişimli bir set bulunamadı; model dilden büyük ölçüde bağımsız olsa da bu bir sınırlamadır
 (ADR 0007).
 
-Her konuşmacının ilk iki kaydı birleştirilip kayıt (ses izi) yapılır, kalan kayıtlar test edilir.
+Her konuşmacının ilk iki kaydından ses izi çıkarılır, kalan kayıtlar test edilir.
 Her test kaydı her ses iziyle karşılaştırılır: aynı konuşmacı hedef, farklı konuşmacı sahtekâr
 denemesidir. Test sesi iki koşulda ölçülür: kaydın tamamı ve ilk 3 sn (müşterinin telefon
-numarasını söylediği kısa cümle kadar).
+numarasını söylediği kısa cümle kadar). Ses izi de iki koşulda çıkarılır: iki kaydın birleşimi ve
+ilk kaydın ilk 5 sn'si (görüşmedeki kimlik cümlesi kadar).
 
     uv run python -m voice_agent.evaluation.speaker_bench --out eval/reports/speaker
 """
@@ -93,9 +94,18 @@ def _download(cache: Path) -> Path:
 
 
 def _load(path: Path) -> FloatArray:
-    from faster_whisper import decode_audio
+    """FLAC → 16 kHz tek kanal (PyAV; faster-whisper ile birlikte gelir)."""
+    import av
 
-    return np.asarray(decode_audio(str(path), sampling_rate=SAMPLE_RATE), dtype=np.float32)
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
+    chunks: list[np.ndarray] = []
+    with av.open(str(path)) as container:
+        for frame in container.decode(audio=0):
+            for out in resampler.resample(frame):
+                chunks.append(out.to_ndarray().reshape(-1))
+        for out in resampler.resample(None):
+            chunks.append(out.to_ndarray().reshape(-1))
+    return (np.concatenate(chunks).astype(np.float32) / 32768.0).astype(np.float32)
 
 
 def load_speakers(root: Path, per_speaker: int, min_s: float) -> dict[str, list[FloatArray]]:
@@ -113,10 +123,21 @@ def load_speakers(root: Path, per_speaker: int, min_s: float) -> dict[str, list[
     return speakers
 
 
+def _enroll(clips: list[FloatArray], enroll_s: float | None) -> FloatArray:
+    """`enroll_s` yoksa ilk iki kayıt birleşik (~15-30 sn), varsa ilk kaydın ilk `enroll_s` sn'si
+    (görüşmede kimlik cümlesinden alınan ses izi kadar)."""
+    if enroll_s is None:
+        return np.concatenate(clips[:2])
+    return clips[0][: int(enroll_s * SAMPLE_RATE)]
+
+
 def run(
-    embedder: OnnxSpeakerEmbedder, speakers: dict[str, list[FloatArray]], crop_s: float | None
+    embedder: OnnxSpeakerEmbedder,
+    speakers: dict[str, list[FloatArray]],
+    enroll_s: float | None,
+    crop_s: float | None,
 ) -> ConditionResult:
-    prints = {s: embedder.embed(np.concatenate(clips[:2])) for s, clips in speakers.items()}
+    prints = {s: embedder.embed(_enroll(clips, enroll_s)) for s, clips in speakers.items()}
     timings: list[float] = []
     targets: list[float] = []
     impostors: list[float] = []
@@ -131,7 +152,10 @@ def run(
     t, i = np.array(targets), np.array(impostors)
     value, threshold = eer(t, i)
     return ConditionResult(
-        condition=f"ilk {crop_s:g} sn" if crop_s else "kaydın tamamı",
+        condition=(
+            f"{f'{enroll_s:g} sn' if enroll_s else '2 kayıt'} / "
+            f"{f'{crop_s:g} sn' if crop_s else 'kaydın tamamı'}"
+        ),
         target_trials=t.size,
         impostor_trials=i.size,
         eer=value,
@@ -167,9 +191,10 @@ def to_markdown(results: list[ConditionResult], speakers: int, parity: float | N
     lines = [
         "## Konuşmacı doğrulama (LibriSpeech test-clean)",
         "",
-        f"{speakers} konuşmacı. Ses izi: ilk iki kaydın birleşimi. Skor: kosinüs benzerliği.",
+        f"{speakers} konuşmacı. Koşul: ses izinin kaynağı / test sesi. Ses izi ya ilk iki kaydın "
+        "birleşimi (2 kayıt) ya da ilk kaydın ilk 5 sn'si. Skor: kosinüs benzerliği.",
         "",
-        "| Test sesi | Hedef | Sahtekâr | EER | EER eşiği | Eşik (FAR %1) | FRR (FAR %1) "
+        "| Ses izi / test sesi | Hedef | Sahtekâr | EER | EER eşiği | Eşik (FAR %1) | FRR (FAR %1) "
         "| Eşik (FAR %0,1) | FRR (FAR %0,1) | Gömme p50 (ms) |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
@@ -195,7 +220,11 @@ def main() -> None:
     root = _download(args.data)
     speakers = load_speakers(root, args.per_speaker, min_s=4.0)
     embedder = OnnxSpeakerEmbedder(download_speaker_model())
-    results = [run(embedder, speakers, None), run(embedder, speakers, 3.0)]
+    results = [
+        run(embedder, speakers, enroll_s, crop_s)
+        for enroll_s in (None, 5.0)
+        for crop_s in (None, 3.0)
+    ]
     parity = fbank_parity(next(iter(speakers.values()))[0])
 
     args.out.mkdir(parents=True, exist_ok=True)
