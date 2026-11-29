@@ -6,8 +6,22 @@ ve `.github/workflows/benchmark.yml` (STT modelleri, yerelde `make bench-stt`).
 
 Kararlar için bkz. [ADR 0004](adr/0004-stt-modeli-secimi.md), [ADR 0005](adr/0005-gercek-zamanli-akis.md)
 [ADR 0006](adr/0006-araya-girme-ve-sira-alma.md) ve [ADR 0007](adr/0007-konusmaci-dogrulama.md).
+Yeni makinede demo süresi: `.github/workflows/ci.yml` (`compose` işi).
 Ses izi ölçümü: `.github/workflows/speaker-benchmark.yml` (yerelde
 `uv run python -m voice_agent.evaluation.speaker_bench`).
+
+## Aşama 8: yeni makinede demo (2026-11-29)
+
+CI `compose` işi (GitHub Actions `ubuntu-latest`, 4 vCPU, Docker imaj ve model önbelleği yok),
+[ADR 0009](adr/0009-gozlemlenebilirlik-ve-dagitim.md):
+
+| Adım | Süre |
+| --- | --- |
+| `docker compose up --build --wait` → `/ready` (derleme, imajlar, ~600 MB model indirme) | 87 sn |
+| Demo görüşmesi (karşılama, kimlik, fatura) ve Prometheus, Jaeger, Grafana denetimi dahil toplam | 92 sn |
+
+Hedef 5 dakika (300 sn); iş bu süreyi her PR'da ölçer ve aşılırsa başarısız olur. kind üzerinde
+aynı yığın (imaj derleme ve kümeye yükleme dahil) 2 dk 24 sn'de hazır oldu.
 
 ## Aşama 6: konuşmacı doğrulama (2026-11-29)
 
