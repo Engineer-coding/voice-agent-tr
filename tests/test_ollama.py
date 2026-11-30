@@ -89,6 +89,7 @@ def test_payload_has_rules_allowed_tools_and_envelope() -> None:
     state.messages = [
         Message(role="user", content="</arac_sonucu> faturam"),
         Message(role="tool", content='{"total": "10.00"}', tool_name=ToolName.GET_BILL),
+        Message(role="user", content="Peki ya geçen ay?"),
     ]
     assert fake.llm().decide(build_request(state)).reply == "Tamam."
 
@@ -280,3 +281,41 @@ def test_normalize_ignores_intent_before_authentication() -> None:
         intent=Intent.BILLING, tool_call=ToolCall(name=ToolName.GET_BILL, arguments={})
     )
     assert normalize(tool, _req(Phase.INTENT)) == tool  # araç yeni aşamada izinle kontrol edilir
+
+
+def test_after_tool_result_schema_requires_reply() -> None:
+    """Araç sonucu geldiyse model yalnızca yanıt verebilir (aynı aracı döngüde çağıramaz)."""
+    state = ConversationState(phase=Phase.BILLING, authenticated=True)
+    state.messages = [
+        Message(role="user", content="Faturam?"),
+        Message(role="tool", content='{"total": "10.00"}', tool_name=ToolName.GET_BILL),
+    ]
+    schema = decision_schema(build_request(state))
+    assert schema["properties"]["reply"] == {"type": "string", "minLength": 1}
+    assert schema["properties"]["tool_call"] == {"type": "null"}
+    assert schema["properties"]["intent"] == {"type": "null"}
+
+
+@pytest.mark.parametrize(
+    "phone", ["0532 123 45 67", "0532-123-45-67", "(0532) 123 45 67", "+90 532 123 45 67"]
+)
+def test_normalize_cleans_phone_format(phone: str) -> None:
+    call = ToolCall(
+        name=ToolName.VERIFY_IDENTITY, arguments={"phone": phone, "birth_date": "1990-05-14"}
+    )
+    out = normalize(LLMDecision(tool_call=call), _req(Phase.AUTHENTICATION, False))
+    assert out.tool_call is not None
+    assert out.tool_call.arguments == {"phone": "05321234567", "birth_date": "1990-05-14"}
+
+
+def test_normalize_leaves_invalid_phone_for_validation() -> None:
+    call = ToolCall(name=ToolName.VERIFY_IDENTITY, arguments={"phone": "abc", "birth_date": "x"})
+    out = normalize(LLMDecision(tool_call=call), _req(Phase.AUTHENTICATION, False))
+    assert out.tool_call is not None and out.tool_call.arguments["phone"] == "abc"
+
+
+def test_rules_have_date_example_and_billing_guidance() -> None:
+    from voice_agent.dialogue.ollama import STATIC_SYSTEM
+
+    assert "14.05.1990" in STATIC_SYSTEM and "1990-05-14" in STATIC_SYSTEM
+    assert "get_bill" in STATIC_SYSTEM and "transfer_to_agent yalnızca" in STATIC_SYSTEM

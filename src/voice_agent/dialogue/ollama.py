@@ -19,6 +19,7 @@ iyi niyetli modelin doğru davranması için:
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass
@@ -39,7 +40,7 @@ from voice_agent.dialogue.prompt import (
     render_messages,
     session_status,
 )
-from voice_agent.tools.schemas import TOOL_ARGS
+from voice_agent.tools.schemas import TOOL_ARGS, ToolName
 
 log = logging.getLogger(__name__)
 
@@ -55,9 +56,13 @@ Yanıtını YALNIZCA şu JSON nesnesiyle ver: {"reply": ..., "tool_call": ..., "
   değişikliği) ya da "fault_report" (arıza); yoksa null.
 Aynı anda hem reply hem tool_call verme. Bilgi gerekiyorsa önce aracı çağır, sonucu gelince
 müşteriye söyle. Kimlik doğrulanmadıysa telefon numarası (05 ile başlayan 11 hane) ve doğum
-tarihi (YYYY-AA-GG) iste; ikisi de varsa verify_identity çağır. Kimlik doğrulandıktan sonra
-müşteri fatura, paket ya da arıza derse intent ver. Paket değişikliğinde önce list_packages,
-müşteri paketi seçince select_package çağır; onayı sen isteme, sistem ister.
+tarihi iste; ikisi de varsa verify_identity çağır. Doğum tarihini YYYY-AA-GG biçimine çevir:
+"14.05.1990", "14/05/1990" ve "14 Mayıs 1990" -> "1990-05-14". Kimlik doğrulandıktan sonra
+müşteri fatura, paket ya da arıza derse intent ver. Faturayla ilgili her soruda (tutar, neden
+yüksek, kalemler) get_bill çağır; dönem söylenmediyse "period": null (son fatura). Paket
+değişikliğinde önce list_packages, müşteri paketi seçince select_package çağır; onayı sen
+isteme, sistem ister. transfer_to_agent yalnızca müşteri temsilci isterse ya da istek
+araçlarla karşılanamıyorsa.
 """
 
 
@@ -71,7 +76,21 @@ def _strip(schema: Any) -> Any:
 
 
 def decision_schema(request: LLMRequest) -> dict[str, Any]:
-    """Bu aşamanın `LLMDecision` şeması: araç adı yalnızca izinli araçlardan biri olabilir."""
+    """Bu aşamanın `LLMDecision` şeması: araç adı yalnızca izinli araçlardan biri olabilir.
+
+    Son mesaj bir araç sonucuysa yalnızca yanıt verilebilir: küçük modeller aynı aracı
+    döngüde yeniden çağırıyordu. Kural tabanlı politika da araç sonucundan sonra hep yanıt verir.
+    """
+    if request.messages and request.messages[-1].role == "tool":
+        return {
+            "type": "object",
+            "properties": {
+                "reply": {"type": "string", "minLength": 1},
+                "tool_call": {"type": "null"},
+                "intent": {"type": "null"},
+            },
+            "required": ["reply", "tool_call", "intent"],
+        }
     calls: list[dict[str, Any]] = [
         {
             "type": "object",
@@ -242,6 +261,7 @@ def normalize(decision: LLMDecision, request: LLMRequest) -> LLMDecision:
       modele yeniden sorar.
     Güvenlik buna dayanmaz: aşama değişimi ve araç izinleri yine `agent.py` / `policy.py`'de.
     """
+    decision = _clean_phone(decision)
     intent = decision.intent
     if intent is None:
         return decision
@@ -253,6 +273,35 @@ def normalize(decision: LLMDecision, request: LLMRequest) -> LLMDecision:
     if decision.tool_call is None:
         return LLMDecision(intent=intent)
     return decision
+
+
+_PHONE_PUNCT = re.compile(r"[\s().-]")
+
+
+def _clean_phone(decision: LLMDecision) -> LLMDecision:
+    """ "0532 123 45 67", "+90 532 ..." gibi yazımları 05XXXXXXXXX'e indirir.
+
+    Yalnızca biçim temizliğidir: sonuç yine `VerifyIdentityArgs` ile doğrulanır.
+    """
+    call = decision.tool_call
+    if call is None or call.name != ToolName.VERIFY_IDENTITY:
+        return decision
+    phone = call.arguments.get("phone")
+    if not isinstance(phone, str):
+        return decision
+    digits = _PHONE_PUNCT.sub("", phone)
+    if digits.startswith("+90"):
+        digits = "0" + digits[3:]
+    elif digits.startswith("90") and len(digits) == 12:
+        digits = "0" + digits[2:]
+    elif digits.startswith("5") and len(digits) == 10:
+        digits = "0" + digits
+    if not re.fullmatch(r"05\d{9}", digits):
+        return decision
+    arguments = {**call.arguments, "phone": digits}
+    return decision.model_copy(
+        update={"tool_call": call.model_copy(update={"arguments": arguments})}
+    )
 
 
 def llm_factory_from_env() -> Callable[[], LLM]:
