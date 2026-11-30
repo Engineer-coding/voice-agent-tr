@@ -49,11 +49,13 @@ DEFAULT_MODEL = "qwen3:30b-a3b-instruct-2507-q4_K_M"
 FALLBACK_REPLY = "Sizi tam anlayamadım, tekrar eder misiniz?"
 
 DECISION_RULES = """\
-Yanıtını YALNIZCA şu JSON nesnesiyle ver: {"reply": ..., "tool_call": ..., "intent": ...}
-- "reply": müşteriye söylenecek kısa Türkçe metin ya da null.
-- "tool_call": {"name": araç adı, "arguments": {...}} ya da null. Yalnızca aşağıdaki araçlar.
+Yanıtını YALNIZCA şu JSON nesnesiyle ver: {"intent": ..., "tool_call": ..., "reply": ...}
 - "intent": müşteri yeni bir konu açtıysa "billing" (fatura), "package_change" (paket
-  değişikliği) ya da "fault_report" (arıza); yoksa null.
+  değişikliği) ya da "fault_report" (arıza); yoksa null. Konu açıldıysa tool_call ve reply null
+  olsun: sistem seni o konunun araçlarıyla yeniden çağırır.
+- "tool_call": {"name": araç adı, "arguments": {...}} ya da null. Yalnızca aşağıdaki araçlar.
+- "reply": müşteriye söylenecek kısa Türkçe metin ya da null. Tutarları araç sonucundaki gibi,
+  Türkçe biçimde söyle: "752.20" -> "752,20 TL"; fatura kalemlerinin adlarını da söyle.
 Aynı anda hem reply hem tool_call verme. Bilgi gerekiyorsa önce aracı çağır, sonucu gelince
 müşteriye söyle. Kimlik doğrulanmadıysa telefon numarası (05 ile başlayan 11 hane) ve doğum
 tarihi iste; ikisi de varsa verify_identity çağır. Doğum tarihini YYYY-AA-GG biçimine çevir:
@@ -85,11 +87,11 @@ def decision_schema(request: LLMRequest) -> dict[str, Any]:
         return {
             "type": "object",
             "properties": {
-                "reply": {"type": "string", "minLength": 1},
-                "tool_call": {"type": "null"},
                 "intent": {"type": "null"},
+                "tool_call": {"type": "null"},
+                "reply": {"type": "string", "minLength": 1},
             },
-            "required": ["reply", "tool_call", "intent"],
+            "required": ["intent", "tool_call", "reply"],
         }
     calls: list[dict[str, Any]] = [
         {
@@ -104,12 +106,13 @@ def decision_schema(request: LLMRequest) -> dict[str, Any]:
     ]
     return {
         "type": "object",
+        # Sıra önemli: model önce konuyu, sonra aracı, en son yanıtı üretir.
         "properties": {
-            "reply": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-            "tool_call": {"anyOf": [*calls, {"type": "null"}]},
             "intent": {"anyOf": [{"enum": [str(i) for i in Intent]}, {"type": "null"}]},
+            "tool_call": {"anyOf": [*calls, {"type": "null"}]},
+            "reply": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         },
-        "required": ["reply", "tool_call", "intent"],
+        "required": ["intent", "tool_call", "reply"],
     }
 
 
@@ -257,7 +260,7 @@ def normalize(decision: LLMDecision, request: LLMRequest) -> LLMDecision:
     Küçük modeller "intent" ile birlikte bir yanıt da yazıyor ("Faturanıza bakıyorum"); yanıt
     turu bitirdiği için yeni aşamanın aracı hiç çağrılmıyordu. Burada:
     - zaten o konudaysa niyet atılır (döngü olmasın),
-    - gerçek bir konu değişikliğinde yanıt atılır; durum makinesi yeni aşamanın araçlarıyla
+    - gerçek bir konu değişikliğinde yanıt ve temsilciye aktarma atılır; durum makinesi yeni aşamanın araçlarıyla
       modele yeniden sorar.
     Güvenlik buna dayanmaz: aşama değişimi ve araç izinleri yine `agent.py` / `policy.py`'de.
     """
@@ -270,7 +273,10 @@ def normalize(decision: LLMDecision, request: LLMRequest) -> LLMDecision:
         if decision.reply is None and decision.tool_call is None:
             return LLMDecision(reply=FALLBACK_REPLY)  # boş karar döngü yaratmasın
         return decision.model_copy(update={"intent": None})
-    if decision.tool_call is None:
+    call = decision.tool_call
+    if call is None or call.name == ToolName.TRANSFER_TO_AGENT:
+        # Konu değişiminde (INTENT aşamasında tek araç temsilciye aktarmadır) küçük modeller
+        # aktarmayı seçiyordu; yeni aşamada asıl araçlarla yeniden sorulur.
         return LLMDecision(intent=intent)
     return decision
 

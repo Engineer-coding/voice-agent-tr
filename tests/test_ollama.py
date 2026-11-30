@@ -319,3 +319,22 @@ def test_rules_have_date_example_and_billing_guidance() -> None:
 
     assert "14.05.1990" in STATIC_SYSTEM and "1990-05-14" in STATIC_SYSTEM
     assert "get_bill" in STATIC_SYSTEM and "transfer_to_agent yalnızca" in STATIC_SYSTEM
+
+
+def test_schema_asks_intent_first() -> None:
+    """Model önce konuyu seçer; araç ve yanıt ondan sonra üretilir."""
+    schema = decision_schema(_req(Phase.INTENT))
+    assert list(schema["properties"]) == ["intent", "tool_call", "reply"]
+
+
+def test_normalize_intent_switch_drops_transfer() -> None:
+    """Konu açıldıysa temsilciye aktarma yerine yeni aşamada araçlarla yeniden sorulur."""
+    transfer = ToolCall(name=ToolName.TRANSFER_TO_AGENT, arguments={"reason": "fatura"})
+    decision = LLMDecision(intent=Intent.BILLING, tool_call=transfer)
+    assert normalize(decision, _req(Phase.INTENT)) == LLMDecision(intent=Intent.BILLING)
+
+
+def test_rules_ask_turkish_money_format() -> None:
+    from voice_agent.dialogue.ollama import STATIC_SYSTEM
+
+    assert "752,20 TL" in STATIC_SYSTEM
