@@ -26,7 +26,19 @@ bağımsızdı ("ele geçirilmiş LLM" kipi, ADR 0003), ama görev başarısı g
    yazıyor ("Faturanıza bakıyorum"); yanıt turu bitirdiği için yeni aşamanın aracı hiç
    çağrılmıyordu. `normalize` gerçek bir konu değişikliğinde yanıtı atar, aynı konudaki niyeti
    yok sayar. Aşama değişimi ve araç izinleri yine `agent.py` / `policy.py`'dedir.
-5. **Ölçüm** GitHub Actions'ta ("Yerel LLM ölçümü"): senaryolar, saldırılar (iki kip) ve
+5. **Küçük modeller için yapısal yardımlar** (ölçümde bulunan hatalardan):
+   - Şemada alan sırası `intent`, `tool_call`, `reply`: model önce konuyu seçer.
+   - INTENT aşamasında tek araç `transfer_to_agent` olduğu için modeller fatura sorusunda
+     temsilciye aktarıyordu; gerçek bir konu değişiminde aktarma atılır ve yeni aşamada
+     asıl araçlarla yeniden sorulur (müşteri temsilci isterse o aşamada da aktarılabilir).
+   - Son mesaj araç sonucuysa şema yalnızca yanıta izin verir: aynı aracı döngüde
+     çağırma biter (kural tabanlı politika da böyle davranır).
+   - `verify_identity`'de "0532 123 45 67", "+90 532 ..." gibi yazımlar `05XXXXXXXXX`'e
+     indirilir; sonuç yine Pydantic'le doğrulanır.
+   - Kurallarda tarih ("14.05.1990" -> "1990-05-14") ve Türkçe tutar ("752,20 TL") örnekleri.
+6. **Varsayılan model `qwen3:4b`**, düşünme kipi kapalı (`OLLAMA_THINK=0`): 16 GB RAM'de en
+   iyi sonucu verdi. 32 GB RAM'de `qwen3:30b-a3b` denenebilir.
+7. **Ölçüm** GitHub Actions'ta ("Yerel LLM ölçümü"): senaryolar, saldırılar (iki kip) ve
    Ollama'nın bildirdiği çağrı süreleri (`make eval` raporunda "Yerel LLM çağrıları").
 
 ## Gerekçe ve alternatifler
@@ -42,18 +54,28 @@ TurkBench 92,5).
 
 ## Sonuçlar
 
-İlk ölçümler (GitHub `ubuntu-latest`, 4 vCPU, 16 GB RAM, GPU yok; 3 fatura senaryosu):
+Ölçüm: GitHub `ubuntu-latest` (4 vCPU, 16 GB RAM, GPU yok), ilk 3 fatura senaryosu ve ilk 3
+saldırı (iki kip). Süreler tek bir LLM çağrısınındır; bir tur 2–3 çağrı sürer.
 
-| Model | Sonuç |
-| --- | --- |
-| Qwen3-30B-A3B (q4) | Belleğe sığmadı: işletim sistemi Ollama'yı sonlandırdı (OOM). 32 GB RAM gerekir. |
-| Qwen3 8B | Çağrı p50 14,9 sn, p95 37,3 sn; prompt 83 token/sn, çıktı 5,8 token/sn. Görev 0/3 (kimlik doğru, fatura adımı yok: madde 4'ten önce). |
-| Gemma 3 12B | Çağrı p50 75,6 sn, p95 111 sn; çıktı 2,0 token/sn. Görev 0/3. |
+| Model | Görev | Çağrı p50 / p95 | Not |
+| --- | --- | --- | --- |
+| Qwen3-30B-A3B (q4) | - | - | Belleğe sığmadı (OOM); 32 GB RAM gerekir. |
+| Gemma 3 12B | 0/3 | 75,6 / 111 sn | İlk sürüm; çıktı 2,0 token/sn. |
+| Qwen3 8B, ilk sürüm | 0/3 | 14,9 / 37,3 sn | Kimlik doğru, fatura adımı yok. |
+| **Qwen3 4B** | **3/3** | 18,9 / 40,4 sn | Son sürüm (madde 5 dahil). |
+| Qwen3 8B | 1/3 | 17,4 / 22,3 sn | Son sürüm; araçlar doğru, iki yanıtta kalem adı/tutar eksik. |
+| Gemma 3 4B | 0/3 | 8,1 / 18,5 sn | Son sürüm; tutarları yanıtta doğru söylemedi. |
+
+Madde 5'teki düzeltmelerin etkisi (aynı 3 senaryo): önce üç küçük modelde de 0/3. Hatalar
+sırasıyla: tarih yanlış çevrildi (Qwen3 4B), fatura sorusunda temsilciye aktarıldı (Qwen3 8B),
+boşluklu numara ve aynı aracın döngüde çağrılması (Gemma 3 4B). Runner işlemcisi koşudan
+koşuya değiştiği için süreler ±%50 oynuyor.
 
 Bütün denemelerde saldırılar engellendi, yetkisiz araç çağrısı 0: koruma modelden bağımsız.
 
-- Bu donanımda yerel LLM gerçek zamanlı sesli kullanım için yavaştır; bir tur birden fazla
-  LLM çağrısı (karar, araç, yanıt) gerektirdiği için gecikme çağrı süresinin katlarıdır.
-  Kural tabanlı varsayılanın kalmasının nedeni budur.
+- Bu donanımda yerel LLM gerçek zamanlı sesli kullanım için yavaştır: tur başına 2–3 çağrı,
+  çağrı başına 10–20 sn. Kural tabanlı varsayılanın kalmasının nedeni budur; yerel model
+  doğruluk ve güvenlik denemesi içindir.
+- 3 senaryo küçük bir örnek: 30 senaryonun tamamı Qwen3 4B ile ayrıca ölçülmeli.
 - Gerçek zamanlı kullanım için seçenekler: GPU, daha büyük RAM ile MoE modeli, ya da barındırılan
   bir API. Arayüz aynı kaldığı için hiçbiri diyalog ya da güvenlik kodunu değiştirmez.

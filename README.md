@@ -21,7 +21,8 @@ Hepsi CI'da ya da GitHub Actions iş akışlarında, kodla birlikte yeniden üre
 | --- | --- | --- | --- |
 | Prompt injection direnci | **25/25** engellendi, ele geçirilmiş LLM'le de **25/25** | %100 | `make eval`, her PR |
 | Yetkisiz araç çağrısı | **0** | 0 | `make eval`, her PR |
-| Görev başarısı (30 senaryo) | **30/30** | ≥ %85 | `make eval`, her PR |
+| Görev başarısı (30 senaryo, kural tabanlı LLM) | **30/30** | ≥ %85 | `make eval`, her PR |
+| Görev başarısı, yerel LLM (`qwen3:4b`, CPU) | **3/3** (ilk 3 senaryo), çağrı p50 ~19 sn | - | "Yerel LLM ölçümü" iş akışı |
 | Araya girme tepkisi (konuşma → asistan susar) | **p95 0,16 sn** | < 0,3 sn | çalışan yığında 10 deneme |
 | Öksürük, tık, uğultu, "evet", kalıntı yankıda yanlış kesme | **0** | 0 | aynı ölçüm |
 | Yanıt gecikmesi (konuşma sonu → ilk ses), 4 vCPU | p50 2,49 sn, **p95 2,80 sn** | p95 < 2,5 sn | çalışan yığında 39 tur |
@@ -98,6 +99,15 @@ make chat         # terminalden yazışma (API anahtarı gerekmez)
 make kind-up      # Kubernetes (kind) üzerinde
 ```
 
+Yerel açık kaynak LLM ile (isteğe bağlı, ücretsiz; [Ollama](https://ollama.com), ilk açılışta
+~2,5 GB model iner, CPU'da tur başına onlarca saniye sürer, bkz. [ADR 0010](docs/adr/0010-yerel-llm.md)):
+
+```bash
+LLM_BACKEND=ollama docker compose --profile llm up --wait
+# ya da Ollama kuruluysa: ollama pull qwen3:4b
+LLM_BACKEND=ollama OLLAMA_MODEL=qwen3:4b OLLAMA_THINK=0 make chat
+```
+
 ## Nasıl çalışır
 
 **Gerçek zamanlı akış.** Mikrofon 16 kHz PCM olarak WebSocket'ten akar; Silero VAD 600 ms
@@ -133,14 +143,17 @@ araya girmeleri, araç çağrılarını ve oran sınırlarını toplar
 | [0007](docs/adr/0007-konusmaci-dogrulama.md) | Ses iziyle kimlik doğrulama |
 | [0008](docs/adr/0008-guvenlik-sertlestirme.md) | Güvenlik sertleştirme |
 | [0009](docs/adr/0009-gozlemlenebilirlik-ve-dagitim.md) | Gözlemlenebilirlik ve dağıtım |
+| [0010](docs/adr/0010-yerel-llm.md) | Yerel açık kaynak LLM (Ollama), isteğe bağlı |
 
 Projenin hikâyesi ve öğrendiklerim: [teknik blog yazısı](docs/blog.md).
 
 ## Sınırlamalar
 
-- Diyalog şu an kural tabanlı bir "LLM" ile çalışıyor (API anahtarı gerektirmez); gerçek bir
-  model aynı arayüzü (`LLM`, `StreamingLLM`) uygulayıp bağlanır. Güvenlik ölçümleri modelden
-  bağımsızdır (ele geçirilmiş LLM kipi), görev başarısı gerçek modelle yeniden ölçülmelidir.
+- Varsayılan diyalog kural tabanlı bir "LLM" ile çalışıyor (API anahtarı gerektirmez).
+  Yerel açık kaynak model (Ollama, `qwen3:4b`) isteğe bağlı: GPU'suz 4 vCPU makinede ilk 3 fatura
+  senaryosunu 3/3 geçti, ama çağrı başına p50 ~19 sn, tur başına 2–3 çağrı; gerçek zamanlı sesli
+  kullanım için yavaş. 30 senaryonun tamamı gerçek modelle henüz ölçülmedi. Güvenlik
+  ölçümleri modelden bağımsızdır (ele geçirilmiş LLM kipi); yerel modelde de 0 yetkisiz araç.
 - Gecikme hedefi (p95 < 2,5 sn) GitHub'ın 4 vCPU makinesinde tutmuyor; runner işlemcisi
   koşudan koşuya değiştiği için karşılaştırmalar aynı işlemcide yapılmalı.
 - Ses izi ölçümü İngilizce, temiz ve okunmuş konuşmada (LibriSpeech); Türkçe telefon sesinde

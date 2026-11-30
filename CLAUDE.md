@@ -42,6 +42,8 @@ Varsayım: GPU yok, her şey CPU'da çalışmalı.
 - `make serve`: ağ geçidini Docker olmadan çalıştır (ses modelleri ilk açılışta iner)
 - `make bench-stt` / `make bench-realtime`: STT karşılaştırması / çalışan yığında gecikme ölçümü (uzun; GitHub Actions'ta çalıştır)
 - Ses izi EER ölçümü: GitHub Actions "Konuşmacı doğrulama ölçümü" (LibriSpeech test-clean)
+- Yerel LLM (Ollama, isteğe bağlı): `LLM_BACKEND=ollama` ile `make chat` / `make eval` / ağ geçidi;
+  compose'da `--profile llm`. Ölçüm: GitHub Actions "Yerel LLM ölçümü" (ADR 0010)
 
 ## Kod standartları
 

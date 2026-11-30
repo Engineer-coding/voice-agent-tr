@@ -20,7 +20,9 @@ services:
       #   LLM_BACKEND=ollama docker compose --profile llm up --wait
       LLM_BACKEND: ${LLM_BACKEND:-rule}
       OLLAMA_URL: http://ollama:11434
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:30b-a3b-instruct-2507-q4_K_M}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:4b}
+      # Qwen3'ün "düşünme" kipi CPU'da her çağrıyı çok uzatır; kapalı.
+      OLLAMA_THINK: ${OLLAMA_THINK:-0}
       # İzler (ADR 0009): Jaeger'a gider; Langfuse anahtarları verilirse oraya da.
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
@@ -114,7 +116,7 @@ services:
     command:
       - ollama serve & sleep 3 && ollama pull "$${OLLAMA_MODEL}" && wait
     environment:
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:30b-a3b-instruct-2507-q4_K_M}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:4b}
       OLLAMA_KEEP_ALIVE: 30m
     healthcheck:
       test: ["CMD-SHELL", "ollama show \"$${OLLAMA_MODEL}\" > /dev/null 2>&1"]

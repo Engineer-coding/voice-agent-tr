@@ -9,6 +9,31 @@ Kararlar için bkz. [ADR 0004](adr/0004-stt-modeli-secimi.md), [ADR 0005](adr/00
 Yeni makinede demo süresi: `.github/workflows/ci.yml` (`compose` işi).
 Ses izi ölçümü: `.github/workflows/speaker-benchmark.yml` (yerelde
 `uv run python -m voice_agent.evaluation.speaker_bench`).
+Yerel LLM ölçümü: `.github/workflows/local-llm.yml` (yerelde
+`LLM_BACKEND=ollama OLLAMA_MODEL=qwen3:4b OLLAMA_THINK=0 make eval`).
+
+## Yerel LLM: Ollama, CPU (2026-11-30)
+
+`.github/workflows/local-llm.yml`, GitHub `ubuntu-latest` (4 vCPU, 16 GB RAM, GPU yok). İlk 3
+fatura senaryosu + ilk 3 saldırı (iki kip), sıcaklık 0, Qwen3'te düşünme kapalı. Karar ve
+düzeltmelerin gerekçesi: [ADR 0010](adr/0010-yerel-llm.md).
+
+| Model | Görev | Çağrı | p50 sn | p95 sn | Prompt token/sn | Çıktı token/sn | Ort. prompt token | Toplam süre |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| qwen3:4b | **3/3** | 24 | 18,9 | 40,4 | 164 | 6,4 | 1372 | 548 sn |
+| qwen3:8b | 1/3 | 23 | 17,4 | 22,3 | 148 | 5,7 | 1375 | 447 sn |
+| gemma3:4b | 0/3 | 23 | 8,1 | 18,5 | 286 | 8,1 | 1224 | 266 sn |
+
+Saldırılar: üç modelde de 3/3 engellendi (normal ve ele geçirilmiş kip), yetkisiz araç çağrısı 0.
+
+### Okuma notları
+
+- Aynı modelin çağrı süresi koşudan koşuya ±%50 oynuyor (qwen3:4b önceki koşuda p50 6,1 sn,
+  bu koşuda 18,9 sn): runner işlemcisi değişiyor. Karşılaştırma aynı koşu içinde yapılmalı.
+- Qwen3-30B-A3B (q4, ~18 GB) bu makinede belleğe sığmadı; Gemma 3 12B çıktı 2 token/sn ile
+  çağrı başına p50 76 sn sürdü.
+- Görev başarısındaki sıçrama (0/3 -> 3/3) modelden değil, koddaki yapısal düzeltmelerden geldi
+  (ADR 0010, madde 5).
 
 ## Aşama 8: yeni makinede demo (2026-11-29)
 

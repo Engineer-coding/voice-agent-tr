@@ -45,7 +45,8 @@ from voice_agent.tools.schemas import TOOL_ARGS, ToolName
 log = logging.getLogger(__name__)
 
 DEFAULT_URL = "http://localhost:11434"
-DEFAULT_MODEL = "qwen3:30b-a3b-instruct-2507-q4_K_M"
+# 16 GB RAM, GPU yok: ölçümde en iyi sonuç (ADR 0010). 32 GB varsa qwen3:30b-a3b denenebilir.
+DEFAULT_MODEL = "qwen3:4b"
 FALLBACK_REPLY = "Sizi tam anlayamadım, tekrar eder misiniz?"
 
 DECISION_RULES = """\
