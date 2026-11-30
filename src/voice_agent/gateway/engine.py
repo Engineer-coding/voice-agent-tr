@@ -67,7 +67,10 @@ def engine_from_env() -> Engine:
 
         speaker = OnnxSpeakerEmbedder(download_speaker_model())
         log.info("Ses izi modeli: %s", speaker.name)
+    from voice_agent.dialogue.ollama import llm_factory_from_env
+
     return Engine(
+        llm_factory=llm_factory_from_env(),
         stt=stt,
         tts=tts,
         vad_factory=SileroVAD,

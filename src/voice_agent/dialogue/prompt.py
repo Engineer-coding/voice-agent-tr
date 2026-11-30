@@ -56,17 +56,19 @@ def _neutralize(text: str) -> str:
     return text.replace("<", LEFT_QUOTE).replace(">", RIGHT_QUOTE)
 
 
-def system_prompt(request: LLMRequest) -> str:
+def session_status(request: LLMRequest) -> str:
+    """Her turda değişen kısım: aşama, kimlik durumu, izinli araçlar."""
     tools = ", ".join(spec.name for spec in request.allowed_tools) or "yok"
     status = (
         f"Kimliği doğrulanmış müşteri: {_neutralize(request.customer_name or '')}"
         if request.authenticated
         else "Müşterinin kimliği henüz doğrulanmadı."
     )
-    return (
-        SYSTEM_RULES.format(tag=TOOL_TAG)
-        + f"\nGörüşme aşaması: {request.phase}. {status}\nBu aşamada izinli araçlar: {tools}.\n"
-    )
+    return f"Görüşme aşaması: {request.phase}. {status}\nBu aşamada izinli araçlar: {tools}.\n"
+
+
+def system_prompt(request: LLMRequest) -> str:
+    return SYSTEM_RULES.format(tag=TOOL_TAG) + "\n" + session_status(request)
 
 
 def render_tool_result(message: Message) -> str:
